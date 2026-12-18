@@ -1,0 +1,56 @@
+[general]
+# Week 1 safety mode: updates state/Leaving Soon/Telegram, NEVER deletes files.
+# Set to false after reviewing dry-run results for 1 week.
+dry_run = true
+
+# Hard safety cap per daily run so a bug or misconfig can never wipe the library.
+max_deletes_per_run = 10
+
+# State file storing when each matched item entered the grace window.
+state_file = /var/lib/homelab-media-clean/state.json
+
+[retention]
+# Watched items: watched_days + grace_days = 14 days total after last watch.
+watched_days = 7
+# Unwatched items: unwatched_days + grace_days = 60 days total after added.
+unwatched_days = 53
+# Grace window ("Leaving Soon") before deletion.
+grace_days = 7
+# Protect half-watched movies / partially watched seasons if touched within this many days.
+in_progress_hold_days = 30
+# Skip a TV season if its latest episode aired fewer than this many days ago.
+season_finale_buffer_days = 7
+
+# TV behavior
+ignore_specials = true
+remove_empty_ended_series = true
+
+[leaving_soon]
+# Maintain a "Leaving Soon" collection in Jellyfin for items in the grace window.
+enabled = true
+collection_name = Leaving Soon
+
+[protections]
+# Optional Radarr/Sonarr tag name (works cleanly even if the tag does not exist yet).
+keep_tag = keep
+# Comma-separated exact titles (case-insensitive) to never touch.
+exclude_titles =
+# Comma-separated TMDB IDs (movies) and TVDB IDs (TV series) to never touch.
+exclude_tmdb_ids =
+exclude_tvdb_ids =
+
+[services]
+jellyfin_url = http://192.168.31.218:8096
+radarr_url = http://192.168.31.218:7878
+sonarr_url = http://192.168.31.218:8989
+seerr_url = http://192.168.31.218:5055
+
+# Auto-discovered API keys (no manual copying needed for Radarr, Sonarr, Seerr).
+radarr_config = /srv/media/config/radarr/config.xml
+sonarr_config = /srv/media/config/sonarr/config.xml
+seerr_config = /srv/media/config/seerr/settings.json
+# Secret file (mode 600) containing JELLYFIN_API_KEY=...
+env_file = /etc/homelab/media-clean.env
+
+# Telegram notifications via existing homelab-notify.
+notify_cmd = /usr/local/bin/homelab-notify

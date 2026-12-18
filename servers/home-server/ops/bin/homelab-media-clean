@@ -1,0 +1,1346 @@
+#!/usr/bin/env python3
+"""homelab-media-clean - declarative movie and TV season retention for MCPC.
+
+Reads plain-text configuration (/etc/homelab/media-clean.conf), discovers
+Radarr/Sonarr/Seerr API keys from /srv/media/config/, reads the Jellyfin API key
+from /etc/homelab/media-clean.env, tracks a 7-day grace window ("Leaving Soon")
+in /var/lib/homelab-media-clean/state.json, deletes only through Radarr/Sonarr
+APIs (and clears Seerr requests), and sends Telegram alerts via homelab-notify.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+
+DEFAULT_CONFIG_PATH = Path("/etc/homelab/media-clean.conf")
+LOCK_FILE = Path("/run/homelab-media-clean.lock")
+SUBSEC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+class CleanError(RuntimeError):
+    """Raised when configuration, secrets, or required API calls fail."""
+
+
+@dataclass(frozen=True)
+class RetentionConfig:
+    """Typed retention and service configuration loaded from INI."""
+
+    dry_run: bool
+    max_deletes_per_run: int
+    state_file: Path
+    watched_days: int
+    unwatched_days: int
+    grace_days: int
+    in_progress_hold_days: int
+    season_finale_buffer_days: int
+    ignore_specials: bool
+    remove_empty_ended_series: bool
+    leaving_soon_enabled: bool
+    leaving_soon_name: str
+    keep_tag: str
+    exclude_titles: frozenset[str]
+    exclude_tmdb_ids: frozenset[str]
+    exclude_tvdb_ids: frozenset[str]
+    jellyfin_url: str
+    radarr_url: str
+    sonarr_url: str
+    seerr_url: str
+    radarr_config: Path
+    sonarr_config: Path
+    seerr_config: Path
+    env_file: Path
+    notify_cmd: Path
+
+
+@dataclass(frozen=True)
+class Secrets:
+    """API keys loaded at runtime and never logged."""
+
+    jellyfin_key: str
+    radarr_key: str
+    sonarr_key: str
+    seerr_key: str | None
+
+
+@dataclass(frozen=True)
+class CandidateAction:
+    """Evaluated status of one movie or TV season."""
+
+    key: str
+    media_type: str  # "movie" | "season"
+    title: str
+    status: str  # "eligible" | "protected" | "active"
+    reason: str
+    size_bytes: int = 0
+    jellyfin_id: str | None = None
+    radarr_id: int | None = None
+    tmdb_id: int | None = None
+    sonarr_series_id: int | None = None
+    tvdb_id: int | None = None
+    season_number: int | None = None
+    episode_ids: tuple[int, ...] = ()
+    episode_file_ids: tuple[int, ...] = ()
+    series_status: str = ""
+
+
+def parse_dt(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp (including 7-digit .NET fractions) as UTC."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = SUBSEC_RE.sub(r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def iso_utc(dt: datetime) -> str:
+    """Format a datetime as an ISO-8601 UTC string with Z suffix."""
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def days_since(now: datetime, past: datetime) -> float:
+    """Return elapsed days between past and now (clamped at 0)."""
+    return max(0.0, (now - past).total_seconds() / 86400.0)
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format byte size into a compact human-readable unit."""
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024.0 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return "0 B"
+
+
+def _parse_csv_set(raw: str, *, lower: bool = False) -> frozenset[str]:
+    items = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            items.append(cleaned.lower() if lower else cleaned)
+    return frozenset(items)
+
+
+def load_config(path: Path) -> RetentionConfig:
+    """Load and validate retention configuration from an INI file."""
+    if not path.is_file():
+        raise CleanError(f"Config file not found: {path}")
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(path, encoding="utf-8")
+    except configparser.Error as exc:
+        raise CleanError(f"Invalid config syntax in {path}: {exc}") from exc
+
+    def non_neg_int(section: str, option: str, fallback: int) -> int:
+        val = cp.getint(section, option, fallback=fallback)
+        if val < 0:
+            raise CleanError(f"[{section}] {option} must be >= 0 (got {val})")
+        return val
+
+    return RetentionConfig(
+        dry_run=cp.getboolean("general", "dry_run", fallback=True),
+        max_deletes_per_run=non_neg_int("general", "max_deletes_per_run", 10),
+        state_file=Path(cp.get("general", "state_file", fallback="/var/lib/homelab-media-clean/state.json")),
+        watched_days=non_neg_int("retention", "watched_days", 7),
+        unwatched_days=non_neg_int("retention", "unwatched_days", 53),
+        grace_days=non_neg_int("retention", "grace_days", 7),
+        in_progress_hold_days=non_neg_int("retention", "in_progress_hold_days", 30),
+        season_finale_buffer_days=non_neg_int("retention", "season_finale_buffer_days", 7),
+        ignore_specials=cp.getboolean("retention", "ignore_specials", fallback=True),
+        remove_empty_ended_series=cp.getboolean("retention", "remove_empty_ended_series", fallback=True),
+        leaving_soon_enabled=cp.getboolean("leaving_soon", "enabled", fallback=True),
+        leaving_soon_name=cp.get("leaving_soon", "collection_name", fallback="Leaving Soon").strip() or "Leaving Soon",
+        keep_tag=cp.get("protections", "keep_tag", fallback="keep").strip().lower(),
+        exclude_titles=_parse_csv_set(cp.get("protections", "exclude_titles", fallback=""), lower=True),
+        exclude_tmdb_ids=_parse_csv_set(cp.get("protections", "exclude_tmdb_ids", fallback="")),
+        exclude_tvdb_ids=_parse_csv_set(cp.get("protections", "exclude_tvdb_ids", fallback="")),
+        jellyfin_url=cp.get("services", "jellyfin_url", fallback="http://192.168.31.218:8096").rstrip("/"),
+        radarr_url=cp.get("services", "radarr_url", fallback="http://192.168.31.218:7878").rstrip("/"),
+        sonarr_url=cp.get("services", "sonarr_url", fallback="http://192.168.31.218:8989").rstrip("/"),
+        seerr_url=cp.get("services", "seerr_url", fallback="http://192.168.31.218:5055").rstrip("/"),
+        radarr_config=Path(cp.get("services", "radarr_config", fallback="/srv/media/config/radarr/config.xml")),
+        sonarr_config=Path(cp.get("services", "sonarr_config", fallback="/srv/media/config/sonarr/config.xml")),
+        seerr_config=Path(cp.get("services", "seerr_config", fallback="/srv/media/config/seerr/settings.json")),
+        env_file=Path(cp.get("services", "env_file", fallback="/etc/homelab/media-clean.env")),
+        notify_cmd=Path(cp.get("services", "notify_cmd", fallback="/usr/local/bin/homelab-notify")),
+    )
+
+
+def _read_arr_api_key(path: Path, name: str) -> str:
+    try:
+        tree = ET.parse(path)
+        node = tree.getroot().find("ApiKey")
+        key = (node.text or "").strip() if node is not None else ""
+    except (OSError, ET.ParseError) as exc:
+        raise CleanError(f"Could not read {name} API key from {path}: {exc}") from exc
+    if not key:
+        raise CleanError(f"Empty {name} API key in {path}")
+    return key
+
+
+def _read_seerr_api_key(path: Path) -> str | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        key = str(data.get("main", {}).get("apiKey", "")).strip()
+        return key or None
+    except (OSError, json.JSONDecodeError, AttributeError) as exc:
+        print(f"WARNING: could not read Seerr API key from {path} ({exc}); Seerr sync skipped.", file=sys.stderr)
+        return None
+
+
+def _read_env_key(path: Path, var_name: str) -> str:
+    if not path.is_file():
+        raise CleanError(f"Secret file not found: {path} (expected {var_name}=...)")
+    value = ""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise CleanError(f"Could not read {path}: {exc}") from exc
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if not line.startswith(f"{var_name}="):
+            continue
+        candidate = line.split("=", 1)[1].strip()
+        if len(candidate) >= 2 and candidate[0] == candidate[-1] and candidate[0] in ("'", '"'):
+            candidate = candidate[1:-1]
+        value = candidate.strip()
+    if not value or value.startswith("REPLACE_"):
+        raise CleanError(f"{var_name} is missing or unset in {path}")
+    return value
+
+
+def load_secrets(cfg: RetentionConfig) -> Secrets:
+    """Discover API keys from local config files without printing secrets."""
+    return Secrets(
+        jellyfin_key=_read_env_key(cfg.env_file, "JELLYFIN_API_KEY"),
+        radarr_key=_read_arr_api_key(cfg.radarr_config, "Radarr"),
+        sonarr_key=_read_arr_api_key(cfg.sonarr_config, "Sonarr"),
+        seerr_key=_read_seerr_api_key(cfg.seerr_config),
+    )
+
+
+def urllib_request_json(
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    payload: object | None = None,
+    timeout: int = 30,
+) -> object:
+    """Send an HTTP request and decode a JSON response if present."""
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    parsed = urllib.parse.urlparse(url)
+    safe_target = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if not body:
+                return None
+            return json.loads(body.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise CleanError(f"HTTP {exc.code} on {method} {safe_target}") from exc
+    except urllib.error.URLError as exc:
+        raise CleanError(f"Connection error on {method} {safe_target}: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise CleanError(f"Invalid JSON from {method} {safe_target}: {exc}") from exc
+
+
+class HttpService:
+    """Base JSON REST client using a pluggable request transport."""
+
+    def __init__(self, base_url: str, headers: dict[str, str], transport=urllib_request_json) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.headers = headers
+        self.transport = transport
+
+    def request(self, method: str, path: str, query: dict[str, object] | None = None, payload: object | None = None):
+        url = f"{self.base_url}{path}"
+        if query:
+            url = f"{url}?{urllib.parse.urlencode(query)}"
+        return self.transport(method, url, self.headers, payload)
+
+
+class JellyfinClient(HttpService):
+    """Minimal Jellyfin REST client for users, library items, and collections."""
+
+    def __init__(self, base_url: str, api_key: str, transport=urllib_request_json) -> None:
+        auth = (
+            f'MediaBrowser Token="{api_key}", '
+            'Client="homelab-media-clean", Device="MCPC", DeviceId="mcpc-media-clean", Version="1.0"'
+        )
+        super().__init__(base_url, {"Authorization": auth}, transport)
+
+    def get_users(self) -> list[dict]:
+        res = self.request("GET", "/Users")
+        if not isinstance(res, list):
+            raise CleanError("Unexpected response from Jellyfin /Users")
+        return res
+
+    def get_user_items(
+        self,
+        user_id: str,
+        include_types: str | None = None,
+        *,
+        fields: str = "DateCreated,ProviderIds",
+        parent_id: str | None = None,
+    ) -> list[dict]:
+        items: list[dict] = []
+        start_index = 0
+        limit = 1000
+        while True:
+            query: dict[str, object] = {
+                "Recursive": "true",
+                "Fields": fields,
+                "EnableUserData": "true",
+                "StartIndex": start_index,
+                "Limit": limit,
+            }
+            if include_types:
+                query["IncludeItemTypes"] = include_types
+            if parent_id is not None:
+                query["ParentId"] = parent_id
+            page = self.request("GET", f"/Users/{user_id}/Items", query=query)
+            if not isinstance(page, dict) or "Items" not in page:
+                raise CleanError("Unexpected response from Jellyfin /Users/.../Items")
+            batch = page.get("Items") or []
+            items.extend(batch)
+            total = int(page.get("TotalRecordCount", len(items)))
+            start_index += len(batch)
+            if not batch or start_index >= total:
+                break
+        return items
+
+    def find_collection(self, admin_user_id: str, name: str) -> dict | None:
+        boxsets = self.get_user_items(admin_user_id, "BoxSet", fields="")
+        target = name.strip().lower()
+        for box in boxsets:
+            if str(box.get("Name", "")).strip().lower() == target:
+                return box
+        return None
+
+    def get_collection_item_ids(self, admin_user_id: str, collection_id: str) -> set[str]:
+        items = self.get_user_items(admin_user_id, None, fields="", parent_id=collection_id)
+        return {str(item["Id"]) for item in items if item.get("Id")}
+
+    def create_collection(self, name: str, item_ids: list[str]) -> str | None:
+        query: dict[str, object] = {"name": name}
+        if item_ids:
+            query["ids"] = ",".join(item_ids)
+        res = self.request("POST", "/Collections", query=query)
+        if isinstance(res, dict):
+            return str(res.get("Id") or "") or None
+        return None
+
+    def add_to_collection(self, collection_id: str, item_ids: list[str]) -> None:
+        if item_ids:
+            self.request("POST", f"/Collections/{collection_id}/Items", query={"ids": ",".join(item_ids)})
+
+    def remove_from_collection(self, collection_id: str, item_ids: list[str]) -> None:
+        if item_ids:
+            self.request("DELETE", f"/Collections/{collection_id}/Items", query={"ids": ",".join(item_ids)})
+
+    def refresh_library(self) -> None:
+        self.request("POST", "/Library/Refresh")
+
+
+class RadarrClient(HttpService):
+    """Minimal Radarr v3 REST client."""
+
+    def __init__(self, base_url: str, api_key: str, transport=urllib_request_json) -> None:
+        super().__init__(base_url, {"X-Api-Key": api_key}, transport)
+
+    def get_movies(self) -> list[dict]:
+        res = self.request("GET", "/api/v3/movie")
+        if not isinstance(res, list):
+            raise CleanError("Unexpected response from Radarr /api/v3/movie")
+        return res
+
+    def get_tags(self) -> dict[int, str]:
+        res = self.request("GET", "/api/v3/tag")
+        if not isinstance(res, list):
+            raise CleanError("Unexpected response from Radarr /api/v3/tag")
+        return {int(t["id"]): str(t["label"]).strip().lower() for t in res if "id" in t and "label" in t}
+
+    def delete_movie(self, movie_id: int) -> None:
+        self.request(
+            "DELETE",
+            f"/api/v3/movie/{movie_id}",
+            query={"deleteFiles": "true", "addImportExclusion": "false"},
+        )
+
+
+class SonarrClient(HttpService):
+    """Minimal Sonarr v3 REST client."""
+
+    def __init__(self, base_url: str, api_key: str, transport=urllib_request_json) -> None:
+        super().__init__(base_url, {"X-Api-Key": api_key}, transport)
+
+    def get_series(self) -> list[dict]:
+        res = self.request("GET", "/api/v3/series")
+        if not isinstance(res, list):
+            raise CleanError("Unexpected response from Sonarr /api/v3/series")
+        return res
+
+    def get_tags(self) -> dict[int, str]:
+        res = self.request("GET", "/api/v3/tag")
+        if not isinstance(res, list):
+            raise CleanError("Unexpected response from Sonarr /api/v3/tag")
+        return {int(t["id"]): str(t["label"]).strip().lower() for t in res if "id" in t and "label" in t}
+
+    def get_episodes(self, series_id: int, *, include_file: bool = False) -> list[dict]:
+        query: dict[str, object] = {"seriesId": series_id}
+        if include_file:
+            query["includeEpisodeFile"] = "true"
+        res = self.request("GET", "/api/v3/episode", query=query)
+        if not isinstance(res, list):
+            raise CleanError(f"Unexpected response from Sonarr /api/v3/episode?seriesId={series_id}")
+        return res
+
+    def unmonitor_episodes(self, episode_ids: list[int]) -> None:
+        if episode_ids:
+            self.request("PUT", "/api/v3/episode/monitor", payload={"episodeIds": episode_ids, "monitored": False})
+
+    def unmonitor_season(self, series_id: int, season_number: int) -> None:
+        series = self.request("GET", f"/api/v3/series/{series_id}")
+        if not isinstance(series, dict):
+            raise CleanError(f"Unexpected response from Sonarr /api/v3/series/{series_id}")
+        changed = False
+        for season in series.get("seasons") or []:
+            if season.get("seasonNumber") == season_number and season.get("monitored"):
+                season["monitored"] = False
+                changed = True
+        if changed:
+            self.request("PUT", f"/api/v3/series/{series_id}", payload=series)
+
+    def delete_episode_file(self, episode_file_id: int) -> None:
+        self.request("DELETE", f"/api/v3/episodefile/{episode_file_id}")
+
+    def delete_series(self, series_id: int) -> None:
+        self.request(
+            "DELETE",
+            f"/api/v3/series/{series_id}",
+            query={"deleteFiles": "true", "addImportListExclusion": "false"},
+        )
+
+
+class SeerrClient(HttpService):
+    """Minimal Seerr/Jellyseerr v1 REST client for clearing deleted requests."""
+
+    def __init__(self, base_url: str, api_key: str, transport=urllib_request_json) -> None:
+        super().__init__(base_url, {"X-Api-Key": api_key}, transport)
+
+    def clear_movie(self, tmdb_id: int) -> None:
+        info = self.request("GET", f"/api/v1/movie/{tmdb_id}")
+        media = info.get("mediaInfo") if isinstance(info, dict) else None
+        if not isinstance(media, dict):
+            return
+        for req in media.get("requests") or []:
+            req_id = req.get("id")
+            if req_id is not None:
+                self.request("DELETE", f"/api/v1/request/{req_id}")
+        media_id = media.get("id")
+        if media_id is not None:
+            self.request("DELETE", f"/api/v1/media/{media_id}")
+
+    def clear_tv(self, tmdb_id: int, season_number: int | None = None) -> None:
+        info = self.request("GET", f"/api/v1/tv/{tmdb_id}")
+        media = info.get("mediaInfo") if isinstance(info, dict) else None
+        if not isinstance(media, dict):
+            return
+        for req in media.get("requests") or []:
+            req_id = req.get("id")
+            if req_id is None:
+                continue
+            if season_number is None:
+                self.request("DELETE", f"/api/v1/request/{req_id}")
+                continue
+            req_seasons = {
+                int(s["seasonNumber"]) if isinstance(s, dict) else int(s)
+                for s in (req.get("seasons") or [])
+                if (isinstance(s, dict) and s.get("seasonNumber") is not None) or isinstance(s, int)
+            }
+            if req_seasons == {season_number}:
+                self.request("DELETE", f"/api/v1/request/{req_id}")
+        if season_number is None and media.get("id") is not None:
+            self.request("DELETE", f"/api/v1/media/{media['id']}")
+
+
+def fetch_inventory(jf: JellyfinClient, radarr: RadarrClient, sonarr: SonarrClient) -> dict:
+    """Fetch complete read-only inventory from Jellyfin, Radarr, and Sonarr."""
+    users = jf.get_users()
+    active_users = [u for u in users if not u.get("Policy", {}).get("IsDisabled", False)]
+    if not active_users:
+        raise CleanError("Jellyfin returned zero active users; aborting fail-closed.")
+
+    admin_users = [u for u in active_users if u.get("Policy", {}).get("IsAdministrator", False)]
+    admin_user_id = str((admin_users or active_users)[0]["Id"])
+
+    items_by_user: dict[str, list[dict]] = {}
+    for user in active_users:
+        uid = str(user["Id"])
+        items_by_user[uid] = jf.get_user_items(uid, "Movie,Series,Season,Episode")
+
+    radarr_movies = radarr.get_movies()
+    radarr_tags = radarr.get_tags()
+    sonarr_series = sonarr.get_series()
+    sonarr_tags = sonarr.get_tags()
+
+    episodes_by_series: dict[int, list[dict]] = {}
+    for series in sonarr_series:
+        stats = series.get("statistics") or {}
+        if int(stats.get("episodeFileCount", 0)) > 0:
+            sid = int(series["id"])
+            episodes_by_series[sid] = sonarr.get_episodes(sid, include_file=True)
+
+    return {
+        "admin_user_id": admin_user_id,
+        "active_user_ids": [str(u["Id"]) for u in active_users],
+        "jf_items_by_user": items_by_user,
+        "radarr_movies": radarr_movies,
+        "radarr_tags": radarr_tags,
+        "sonarr_series": sonarr_series,
+        "sonarr_tags": sonarr_tags,
+        "sonarr_episodes": episodes_by_series,
+    }
+
+
+def _has_keep_tag(tag_ids: list[int], tag_map: dict[int, str], keep_tag: str) -> bool:
+    if not keep_tag:
+        return False
+    return any(tag_map.get(int(tid), "") == keep_tag for tid in (tag_ids or []))
+
+
+def _build_jf_index(inventory: dict) -> dict:
+    """Index Jellyfin movies, series, seasons, and episodes across all active users."""
+    movies_by_tmdb: dict[str, dict[str, list[dict]]] = {}
+    series_by_tvdb: dict[str, str] = {}
+    series_by_tmdb: dict[str, str] = {}
+    series_fav: dict[str, bool] = {}
+    seasons_fav: dict[tuple[str, int], bool] = {}
+    season_num_by_jf_id: dict[str, int] = {}
+    episodes_by_series_season: dict[tuple[str, int], dict[str, dict[str, dict]]] = {}
+
+    for uid, items in inventory["jf_items_by_user"].items():
+        for item in items:
+            itype = item.get("Type")
+            pids = item.get("ProviderIds") or {}
+            ud = item.get("UserData") or {}
+            is_fav = bool(ud.get("IsFavorite", False))
+
+            if itype == "Movie":
+                tmdb = str(pids.get("Tmdb") or "").strip()
+                if tmdb:
+                    movies_by_tmdb.setdefault(tmdb, {}).setdefault(uid, []).append(item)
+            elif itype == "Series":
+                jf_id = str(item.get("Id") or "")
+                tvdb = str(pids.get("Tvdb") or "").strip()
+                tmdb = str(pids.get("Tmdb") or "").strip()
+                if tvdb and jf_id:
+                    series_by_tvdb[tvdb] = jf_id
+                if tmdb and jf_id:
+                    series_by_tmdb[tmdb] = jf_id
+                if jf_id:
+                    series_fav[jf_id] = series_fav.get(jf_id, False) or is_fav
+            elif itype == "Season":
+                jf_id = str(item.get("Id") or "")
+                series_id = str(item.get("SeriesId") or "")
+                snum = item.get("IndexNumber")
+                if jf_id and snum is not None:
+                    season_num_by_jf_id[jf_id] = int(snum)
+                if series_id and snum is not None:
+                    key = (series_id, int(snum))
+                    seasons_fav[key] = seasons_fav.get(key, False) or is_fav
+
+    # Second pass for Episodes (season_num_by_jf_id is guaranteed populated).
+    for uid, items in inventory["jf_items_by_user"].items():
+        for item in items:
+            if item.get("Type") != "Episode":
+                continue
+            series_id = str(item.get("SeriesId") or "")
+            ep_id = str(item.get("Id") or "")
+            snum = item.get("ParentIndexNumber")
+            if snum is None:
+                snum = season_num_by_jf_id.get(str(item.get("SeasonId") or ""))
+            if not series_id or not ep_id or snum is None:
+                continue
+            ss_key = (series_id, int(snum))
+            episodes_by_series_season.setdefault(ss_key, {}).setdefault(ep_id, {})[uid] = item
+
+    return {
+        "movies_by_tmdb": movies_by_tmdb,
+        "series_by_tvdb": series_by_tvdb,
+        "series_by_tmdb": series_by_tmdb,
+        "series_fav": series_fav,
+        "seasons_fav": seasons_fav,
+        "episodes_by_series_season": episodes_by_series_season,
+    }
+
+
+def _resolve_manual_watch_time(
+    key: str,
+    now: datetime,
+    existing_seen_watched: dict[str, str],
+    new_seen_watched: dict[str, str],
+) -> datetime:
+    saved = parse_dt(existing_seen_watched.get(key))
+    if saved is not None:
+        new_seen_watched[key] = iso_utc(saved)
+        return saved
+    new_seen_watched[key] = iso_utc(now)
+    return now
+
+
+def _evaluate_movie(
+    movie: dict,
+    cfg: RetentionConfig,
+    jf_index: dict,
+    radarr_tags: dict[int, str],
+    existing_seen_watched: dict[str, str],
+    new_seen_watched: dict[str, str],
+    now: datetime,
+) -> CandidateAction | None:
+    if not movie.get("hasFile"):
+        return None
+    title = str(movie.get("title") or "Unknown Movie")
+    tmdb_id = int(movie.get("tmdbId") or 0)
+    tmdb_str = str(tmdb_id)
+    key = f"movie:{tmdb_id}"
+    size_bytes = int(movie.get("sizeOnDisk") or 0)
+    radarr_id = int(movie["id"])
+
+    by_user = jf_index["movies_by_tmdb"].get(tmdb_str)
+    if not by_user:
+        return CandidateAction(
+            key=key,
+            media_type="movie",
+            title=title,
+            status="protected",
+            reason="unmatched-in-jellyfin",
+            size_bytes=size_bytes,
+            radarr_id=radarr_id,
+            tmdb_id=tmdb_id,
+        )
+
+    all_items = [it for uitems in by_user.values() for it in uitems]
+    jf_id = str(all_items[0].get("Id") or "") or None
+
+    if tmdb_str in cfg.exclude_tmdb_ids or title.lower() in cfg.exclude_titles:
+        return CandidateAction(key, "movie", title, "protected", "excluded", size_bytes, jf_id, radarr_id, tmdb_id)
+    if _has_keep_tag(movie.get("tags") or [], radarr_tags, cfg.keep_tag):
+        return CandidateAction(key, "movie", title, "protected", "keep-tag", size_bytes, jf_id, radarr_id, tmdb_id)
+    if any(bool((it.get("UserData") or {}).get("IsFavorite", False)) for it in all_items):
+        return CandidateAction(key, "movie", title, "protected", "favorite", size_bytes, jf_id, radarr_id, tmdb_id)
+
+    created_dates = [d for d in (parse_dt(it.get("DateCreated")) for it in all_items) if d is not None]
+    added_at = max(created_dates) if created_dates else parse_dt(movie.get("added"))
+    if added_at is None:
+        return CandidateAction(key, "movie", title, "protected", "missing-date", size_bytes, jf_id, radarr_id, tmdb_id)
+
+    rewatch_cutoff = added_at - timedelta(days=1)
+    fresh_watch_dates: list[datetime] = []
+    any_fresh_watch = False
+    stale_watch_only = False
+    in_progress_hold = False
+
+    for uitems in by_user.values():
+        for it in uitems:
+            ud = it.get("UserData") or {}
+            played = bool(ud.get("Played", False))
+            pos_ticks = int(ud.get("PlaybackPositionTicks") or 0)
+            lp = parse_dt(ud.get("LastPlayedDate"))
+
+            if pos_ticks > 0 and not played:
+                if lp is None or days_since(now, lp) < cfg.in_progress_hold_days:
+                    in_progress_hold = True
+            if played:
+                if lp is None or lp >= rewatch_cutoff:
+                    any_fresh_watch = True
+                    if lp is not None:
+                        fresh_watch_dates.append(lp)
+                else:
+                    stale_watch_only = True
+
+    if in_progress_hold:
+        return CandidateAction(key, "movie", title, "protected", "in-progress", size_bytes, jf_id, radarr_id, tmdb_id)
+
+    age_days = days_since(now, added_at)
+    if any_fresh_watch:
+        last_watched = max(fresh_watch_dates) if fresh_watch_dates else _resolve_manual_watch_time(
+            key, now, existing_seen_watched, new_seen_watched
+        )
+        watch_days = days_since(now, last_watched)
+        if age_days >= cfg.watched_days and watch_days >= cfg.watched_days:
+            return CandidateAction(
+                key, "movie", title, "eligible", f"watched {int(watch_days)}d ago",
+                size_bytes, jf_id, radarr_id, tmdb_id,
+            )
+        return CandidateAction(
+            key, "movie", title, "active", f"watched {int(watch_days)}d ago (< {cfg.watched_days}d)",
+            size_bytes, jf_id, radarr_id, tmdb_id,
+        )
+
+    reason_prefix = "rewatch-unwatched" if stale_watch_only else "unwatched"
+    if age_days >= cfg.unwatched_days:
+        return CandidateAction(
+            key, "movie", title, "eligible", f"{reason_prefix} {int(age_days)}d",
+            size_bytes, jf_id, radarr_id, tmdb_id,
+        )
+    if stale_watch_only:
+        return CandidateAction(
+            key, "movie", title, "protected", f"rewatch-guard (added {int(age_days)}d ago)",
+            size_bytes, jf_id, radarr_id, tmdb_id,
+        )
+    return CandidateAction(
+        key, "movie", title, "active", f"unwatched {int(age_days)}d (< {cfg.unwatched_days}d)",
+        size_bytes, jf_id, radarr_id, tmdb_id,
+    )
+
+
+def _evaluate_season(
+    series: dict,
+    season_num: int,
+    sonarr_eps: list[dict],
+    cfg: RetentionConfig,
+    jf_index: dict,
+    sonarr_tags: dict[int, str],
+    active_user_ids: list[str],
+    existing_seen_watched: dict[str, str],
+    new_seen_watched: dict[str, str],
+    now: datetime,
+) -> CandidateAction | None:
+    if cfg.ignore_specials and season_num == 0:
+        return None
+    eps_with_files = [ep for ep in sonarr_eps if ep.get("hasFile") and int(ep.get("episodeFileId") or 0) > 0]
+    if not eps_with_files:
+        return None
+
+    series_title = str(series.get("title") or "Unknown Series")
+    label = f"{series_title} - Season {season_num}"
+    series_id = int(series["id"])
+    tvdb_id = int(series.get("tvdbId") or 0)
+    tmdb_id = int(series.get("tmdbId") or 0)
+    series_status = str(series.get("status") or "").lower()
+    key = f"season:{tvdb_id or series_id}:S{season_num:02d}"
+    ep_ids = tuple(int(ep["id"]) for ep in sonarr_eps if "id" in ep)
+    ep_file_ids = tuple(sorted({int(ep["episodeFileId"]) for ep in eps_with_files}))
+    size_bytes = sum(int((ep.get("episodeFile") or {}).get("size") or 0) for ep in eps_with_files)
+
+    series_jf_id = (
+        jf_index["series_by_tvdb"].get(str(tvdb_id))
+        or jf_index["series_by_tmdb"].get(str(tmdb_id))
+    )
+    if not series_jf_id:
+        return CandidateAction(
+            key, "season", label, "protected", "unmatched-in-jellyfin", size_bytes, None, None, tmdb_id,
+            series_id, tvdb_id, season_num, ep_ids, ep_file_ids, series_status,
+        )
+
+    common_kwargs = dict(
+        size_bytes=size_bytes,
+        jellyfin_id=series_jf_id,
+        tmdb_id=tmdb_id or None,
+        sonarr_series_id=series_id,
+        tvdb_id=tvdb_id or None,
+        season_number=season_num,
+        episode_ids=ep_ids,
+        episode_file_ids=ep_file_ids,
+        series_status=series_status,
+    )
+
+    if str(tvdb_id) in cfg.exclude_tvdb_ids or series_title.lower() in cfg.exclude_titles:
+        return CandidateAction(key, "season", label, "protected", "excluded", **common_kwargs)
+    if _has_keep_tag(series.get("tags") or [], sonarr_tags, cfg.keep_tag):
+        return CandidateAction(key, "season", label, "protected", "keep-tag", **common_kwargs)
+
+    ep_map = jf_index["episodes_by_series_season"].get((series_jf_id, season_num), {})
+    ep_fav = any(
+        bool((ep_item.get("UserData") or {}).get("IsFavorite", False))
+        for user_eps in ep_map.values()
+        for ep_item in user_eps.values()
+    )
+    if (
+        jf_index["series_fav"].get(series_jf_id, False)
+        or jf_index["seasons_fav"].get((series_jf_id, season_num), False)
+        or ep_fav
+    ):
+        return CandidateAction(key, "season", label, "protected", "favorite", **common_kwargs)
+
+    # Ensure the season has finished airing and all aired monitored episodes exist.
+    aired_dates: list[datetime] = []
+    for ep in sonarr_eps:
+        air_dt = parse_dt(ep.get("airDateUtc"))
+        monitored = bool(ep.get("monitored", False))
+        if monitored and (air_dt is None or air_dt > now):
+            return CandidateAction(key, "season", label, "protected", "airing", **common_kwargs)
+        if air_dt is not None and air_dt <= now:
+            aired_dates.append(air_dt)
+            if monitored and not ep.get("hasFile"):
+                return CandidateAction(key, "season", label, "protected", "incomplete-season", **common_kwargs)
+    if aired_dates and days_since(now, max(aired_dates)) < cfg.season_finale_buffer_days:
+        return CandidateAction(key, "season", label, "protected", "recent-finale", **common_kwargs)
+
+    if len(ep_map) < len(eps_with_files):
+        return CandidateAction(key, "season", label, "protected", "jellyfin-sync-pending", **common_kwargs)
+
+    # Compute latest DateCreated across all Jellyfin episodes in this season.
+    season_added_dates: list[datetime] = []
+    for user_eps in ep_map.values():
+        ep_dates = [d for d in (parse_dt(it.get("DateCreated")) for it in user_eps.values()) if d is not None]
+        if ep_dates:
+            season_added_dates.append(max(ep_dates))
+    if len(season_added_dates) < len(ep_map):
+        return CandidateAction(key, "season", label, "protected", "missing-date", **common_kwargs)
+    season_added_at = max(season_added_dates)
+
+    # Evaluate per-user completion vs mid-season progress.
+    completed_watch_dates: list[datetime] = []
+    any_user_completed = False
+    mid_season_hold = False
+    stale_watch_only = False
+
+    for uid in active_user_ids:
+        ep_played_flags: list[bool] = []
+        ep_started_flags: list[bool] = []
+        user_fresh_dates: list[datetime] = []
+        user_active_dates: list[datetime] = []
+
+        for user_eps in ep_map.values():
+            it = user_eps.get(uid)
+            if not it:
+                ep_played_flags.append(False)
+                ep_started_flags.append(False)
+                continue
+            ud = it.get("UserData") or {}
+            ep_added = parse_dt(it.get("DateCreated")) or season_added_at
+            lp = parse_dt(ud.get("LastPlayedDate"))
+            played = bool(ud.get("Played", False))
+            pos_ticks = int(ud.get("PlaybackPositionTicks") or 0)
+            fresh_played = played and (lp is None or lp >= ep_added - timedelta(days=1))
+            if played and not fresh_played:
+                stale_watch_only = True
+            started = fresh_played or (pos_ticks > 0)
+            ep_played_flags.append(fresh_played)
+            ep_started_flags.append(started)
+            if fresh_played and lp is not None:
+                user_fresh_dates.append(lp)
+            if started and lp is not None and lp >= ep_added - timedelta(days=1):
+                user_active_dates.append(lp)
+
+        if ep_played_flags and all(ep_played_flags):
+            any_user_completed = True
+            completed_watch_dates.extend(user_fresh_dates)
+        elif any(ep_started_flags):
+            if not user_active_dates or days_since(now, max(user_active_dates)) < cfg.in_progress_hold_days:
+                mid_season_hold = True
+
+    if mid_season_hold:
+        return CandidateAction(key, "season", label, "protected", "in-progress", **common_kwargs)
+
+    age_days = days_since(now, season_added_at)
+    if any_user_completed:
+        last_watched = max(completed_watch_dates) if completed_watch_dates else _resolve_manual_watch_time(
+            key, now, existing_seen_watched, new_seen_watched
+        )
+        watch_days = days_since(now, last_watched)
+        if age_days >= cfg.watched_days and watch_days >= cfg.watched_days:
+            return CandidateAction(
+                key, "season", label, "eligible", f"season watched {int(watch_days)}d ago", **common_kwargs
+            )
+        return CandidateAction(
+            key, "season", label, "active", f"season watched {int(watch_days)}d ago (< {cfg.watched_days}d)",
+            **common_kwargs,
+        )
+
+    if age_days >= cfg.unwatched_days:
+        prefix = "rewatch-unwatched" if stale_watch_only else "season unwatched"
+        return CandidateAction(key, "season", label, "eligible", f"{prefix} {int(age_days)}d", **common_kwargs)
+    if stale_watch_only:
+        return CandidateAction(
+            key, "season", label, "protected", f"rewatch-guard (added {int(age_days)}d ago)", **common_kwargs
+        )
+    return CandidateAction(
+        key, "season", label, "active", f"season unwatched {int(age_days)}d (< {cfg.unwatched_days}d)",
+        **common_kwargs,
+    )
+
+
+def evaluate_library(
+    cfg: RetentionConfig,
+    inventory: dict,
+    existing_seen_watched: dict[str, str],
+    now: datetime,
+) -> tuple[list[CandidateAction], dict[str, str]]:
+    """Evaluate all movies and TV seasons cleanly without side effects."""
+    jf_index = _build_jf_index(inventory)
+    new_seen_watched: dict[str, str] = {}
+    results: list[CandidateAction] = []
+
+    for movie in inventory["radarr_movies"]:
+        cand = _evaluate_movie(
+            movie, cfg, jf_index, inventory["radarr_tags"], existing_seen_watched, new_seen_watched, now
+        )
+        if cand is not None:
+            results.append(cand)
+
+    for series in inventory["sonarr_series"]:
+        sid = int(series["id"])
+        eps = inventory["sonarr_episodes"].get(sid) or []
+        by_season: dict[int, list[dict]] = {}
+        for ep in eps:
+            if ep.get("seasonNumber") is not None:
+                by_season.setdefault(int(ep["seasonNumber"]), []).append(ep)
+        for snum in sorted(by_season):
+            cand = _evaluate_season(
+                series,
+                snum,
+                by_season[snum],
+                cfg,
+                jf_index,
+                inventory["sonarr_tags"],
+                inventory["active_user_ids"],
+                existing_seen_watched,
+                new_seen_watched,
+                now,
+            )
+            if cand is not None:
+                results.append(cand)
+
+    return results, new_seen_watched
+
+
+def load_state(path: Path) -> dict:
+    """Load state.json if present, returning a clean default structure otherwise."""
+    if not path.is_file():
+        return {"grace": {}, "seen_watched": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CleanError(f"Corrupt or unreadable state file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CleanError(f"Invalid state format in {path}")
+    return {
+        "grace": dict(data.get("grace") or {}),
+        "seen_watched": dict(data.get("seen_watched") or {}),
+    }
+
+
+def save_state(path: Path, state: dict) -> None:
+    """Persist state.json atomically with restrictive permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, path)
+
+
+def apply_grace_window(
+    candidates: list[CandidateAction],
+    state: dict,
+    new_seen_watched: dict[str, str],
+    grace_days: int,
+    now: datetime,
+) -> dict:
+    """Update grace timers for eligible items and detect rescued items."""
+    old_grace: dict[str, dict] = dict(state.get("grace") or {})
+    eligible_by_key = {c.key: c for c in candidates if c.status == "eligible"}
+
+    new_grace: dict[str, dict] = {}
+    newly_entered: list[CandidateAction] = []
+    due_for_deletion: list[tuple[CandidateAction, datetime]] = []
+    in_grace: list[tuple[CandidateAction, float]] = []
+
+    for key, cand in eligible_by_key.items():
+        prev = old_grace.get(key)
+        entered_at = parse_dt(prev.get("entered_at")) if isinstance(prev, dict) else None
+        if entered_at is None:
+            entered_at = now
+            newly_entered.append(cand)
+        new_grace[key] = {
+            "entered_at": iso_utc(entered_at),
+            "title": cand.title,
+            "media_type": cand.media_type,
+            "reason": cand.reason,
+            "jellyfin_id": cand.jellyfin_id,
+            "size_bytes": cand.size_bytes,
+        }
+        elapsed = days_since(now, entered_at)
+        if elapsed >= grace_days:
+            due_for_deletion.append((cand, entered_at))
+        else:
+            in_grace.append((cand, max(0.0, grace_days - elapsed)))
+
+    due_for_deletion.sort(key=lambda pair: (pair[1], pair[0].title.lower()))
+    in_grace.sort(key=lambda pair: (pair[1], pair[0].title.lower()))
+    saved_from_grace = [
+        {"key": k, "title": str((v or {}).get("title") or k)}
+        for k, v in sorted(old_grace.items())
+        if k not in eligible_by_key
+    ]
+
+    return {
+        "new_state": {"grace": new_grace, "seen_watched": new_seen_watched},
+        "newly_entered": sorted(newly_entered, key=lambda c: c.title.lower()),
+        "due_for_deletion": [cand for cand, _ in due_for_deletion],
+        "in_grace": in_grace,
+        "saved_from_grace": saved_from_grace,
+    }
+
+
+def _clear_seerr_safe(seerr: SeerrClient | None, cand: CandidateAction, whole_series: bool = False) -> None:
+    if seerr is None or not cand.tmdb_id:
+        return
+    try:
+        if cand.media_type == "movie":
+            seerr.clear_movie(cand.tmdb_id)
+        else:
+            seerr.clear_tv(cand.tmdb_id, season_number=None if whole_series else cand.season_number)
+    except CleanError as exc:
+        print(f"WARNING: Seerr clear failed for {cand.title}: {exc}", file=sys.stderr)
+
+
+def execute_deletions(
+    due_items: list[CandidateAction],
+    cfg: RetentionConfig,
+    radarr: RadarrClient,
+    sonarr: SonarrClient,
+    seerr: SeerrClient | None,
+    jf: JellyfinClient,
+    dry_run: bool,
+) -> tuple[list[CandidateAction], list[CandidateAction], list[str]]:
+    """Delete up to max_deletes_per_run items via Radarr/Sonarr and clear Seerr."""
+    capped = due_items[: cfg.max_deletes_per_run] if cfg.max_deletes_per_run > 0 else []
+    deferred = due_items[len(capped) :]
+    if dry_run or not capped:
+        return ([], capped, []) if dry_run else ([], [], [])
+
+    deleted: list[CandidateAction] = []
+    errors: list[str] = []
+
+    for cand in capped:
+        try:
+            if cand.media_type == "movie" and cand.radarr_id is not None:
+                radarr.delete_movie(cand.radarr_id)
+                _clear_seerr_safe(seerr, cand)
+                deleted.append(cand)
+            elif cand.media_type == "season" and cand.sonarr_series_id is not None and cand.season_number is not None:
+                sonarr.unmonitor_episodes(list(cand.episode_ids))
+                sonarr.unmonitor_season(cand.sonarr_series_id, cand.season_number)
+                for efid in cand.episode_file_ids:
+                    sonarr.delete_episode_file(efid)
+
+                deleted_whole_series = False
+                if cfg.remove_empty_ended_series and cand.series_status == "ended":
+                    remaining_eps = sonarr.get_episodes(cand.sonarr_series_id)
+                    if not any(ep.get("hasFile") for ep in remaining_eps):
+                        sonarr.delete_series(cand.sonarr_series_id)
+                        deleted_whole_series = True
+                _clear_seerr_safe(seerr, cand, whole_series=deleted_whole_series)
+                deleted.append(cand)
+        except CleanError as exc:
+            errors.append(f"{cand.title}: {exc}")
+
+    if deleted:
+        try:
+            jf.refresh_library()
+        except CleanError as exc:
+            print(f"WARNING: Jellyfin library refresh failed: {exc}", file=sys.stderr)
+
+    return deleted, deferred, errors
+
+
+def sync_leaving_soon(jf: JellyfinClient, admin_user_id: str, collection_name: str, state: dict) -> None:
+    """Keep Jellyfin's Leaving Soon BoxSet aligned with state['grace']."""
+    desired_ids: list[str] = []
+    seen: set[str] = set()
+    for entry in (state.get("grace") or {}).values():
+        jf_id = (entry or {}).get("jellyfin_id")
+        if jf_id and jf_id not in seen:
+            seen.add(jf_id)
+            desired_ids.append(str(jf_id))
+
+    col = jf.find_collection(admin_user_id, collection_name)
+    if col is None:
+        if desired_ids:
+            jf.create_collection(collection_name, desired_ids)
+        return
+
+    col_id = str(col["Id"])
+    current_ids = jf.get_collection_item_ids(admin_user_id, col_id)
+    desired_set = set(desired_ids)
+    to_add = [i for i in desired_ids if i not in current_ids]
+    to_remove = sorted(current_ids - desired_set)
+    if to_add:
+        jf.add_to_collection(col_id, to_add)
+    if to_remove:
+        jf.remove_from_collection(col_id, to_remove)
+
+
+def build_notification_text(
+    *,
+    dry_run: bool,
+    newly_entered: list[CandidateAction],
+    deleted: list[CandidateAction],
+    would_delete: list[CandidateAction],
+    saved_from_grace: list[dict],
+    errors: list[str],
+    grace_days: int,
+) -> str | None:
+    """Build a concise Telegram summary only when something changed or failed."""
+    if not (newly_entered or deleted or would_delete or saved_from_grace or errors):
+        return None
+    prefix = "[DRY RUN] " if dry_run else ""
+    lines = [f"{prefix}homelab-media-clean report:"]
+    if deleted:
+        total_bytes = sum(c.size_bytes for c in deleted)
+        lines.append(f"Deleted {len(deleted)} item(s) ({format_bytes(total_bytes)}):")
+        for c in deleted[:15]:
+            lines.append(f"- {c.title} ({c.reason})")
+    if would_delete:
+        total_bytes = sum(c.size_bytes for c in would_delete)
+        lines.append(f"Would delete {len(would_delete)} item(s) ({format_bytes(total_bytes)}):")
+        for c in would_delete[:15]:
+            lines.append(f"- {c.title} ({c.reason})")
+    if newly_entered:
+        lines.append(f"Added to Leaving Soon ({grace_days}d grace): {len(newly_entered)} item(s):")
+        for c in newly_entered[:15]:
+            lines.append(f"- {c.title} ({c.reason})")
+    if saved_from_grace:
+        lines.append(f"Saved from Leaving Soon: {len(saved_from_grace)} item(s):")
+        for s in saved_from_grace[:10]:
+            lines.append(f"- {s['title']}")
+    if errors:
+        lines.append(f"Errors ({len(errors)}):")
+        for err in errors[:5]:
+            lines.append(f"- {err}")
+    return "\n".join(lines)[:3500]
+
+
+def send_notification(notify_cmd: Path, text: str, *, urgent: bool = False) -> None:
+    """Send Telegram notification using existing homelab-notify."""
+    if not notify_cmd.exists():
+        print(f"WARNING: notify command not found: {notify_cmd}", file=sys.stderr)
+        return
+    args = [str(notify_cmd)]
+    if urgent:
+        args.append("--urgent")
+    args.append(text)
+    try:
+        subprocess.run(args, check=False, timeout=20)
+    except OSError as exc:
+        print(f"WARNING: failed to run {notify_cmd}: {exc}", file=sys.stderr)
+
+
+def print_dry_run_report(
+    cfg: RetentionConfig,
+    candidates: list[CandidateAction],
+    grace_res: dict,
+    *,
+    verbose: bool = False,
+) -> None:
+    """Print a readable terminal summary of what would happen."""
+    due = grace_res["due_for_deletion"]
+    in_grace = grace_res["in_grace"]
+    saved = grace_res["saved_from_grace"]
+    protected = [c for c in candidates if c.status == "protected"]
+    active = [c for c in candidates if c.status == "active"]
+
+    print(f"homelab-media-clean dry-run preview (config dry_run={str(cfg.dry_run).lower()})")
+    print(
+        f"Rules: watched >={cfg.watched_days}d + {cfg.grace_days}d grace = {cfg.watched_days + cfg.grace_days}d | "
+        f"unwatched >={cfg.unwatched_days}d + {cfg.grace_days}d grace = {cfg.unwatched_days + cfg.grace_days}d"
+    )
+    print(
+        f"Summary: {len(due)} due now, {len(in_grace)} in Leaving Soon ({len(grace_res['newly_entered'])} new), "
+        f"{len(saved)} rescued, {len(protected)} protected, {len(active)} active\n"
+    )
+
+    if due:
+        total_due = format_bytes(sum(c.size_bytes for c in due))
+        print(f"== Due for deletion now (cap {cfg.max_deletes_per_run}/run, total {total_due}):")
+        for idx, c in enumerate(due, 1):
+            cap_note = " [DEFERRED BY CAP]" if idx > cfg.max_deletes_per_run else ""
+            print(f"  {c.title} [{c.media_type}] | {c.reason} | {format_bytes(c.size_bytes)}{cap_note}")
+        print()
+
+    if in_grace:
+        newly_keys = {c.key for c in grace_res["newly_entered"]}
+        print("== In / Entering Leaving Soon (grace window):")
+        for c, rem in in_grace:
+            tag = "NEW" if c.key in newly_keys else f"{rem:.1f}d left"
+            print(f"  {c.title} [{c.media_type}] | {c.reason} | {tag} | {format_bytes(c.size_bytes)}")
+        print()
+
+    if saved:
+        print("== Saved from Leaving Soon:")
+        for s in saved:
+            print(f"  {s['title']}")
+        print()
+
+    if protected:
+        print(f"== Protected ({len(protected)}):")
+        for c in sorted(protected, key=lambda item: item.title.lower()):
+            print(f"  {c.title} [{c.media_type}] | {c.reason}")
+        print()
+
+    if verbose and active:
+        print(f"== Active / waiting ({len(active)}):")
+        for c in sorted(active, key=lambda item: item.title.lower()):
+            print(f"  {c.title} [{c.media_type}] | {c.reason}")
+        print()
+
+
+def print_status(cfg: RetentionConfig, config_path: Path, now: datetime) -> int:
+    """Print items currently tracked in the grace window from state.json."""
+    state = load_state(cfg.state_file)
+    grace = state.get("grace") or {}
+    print(f"Config: {config_path} (dry_run={str(cfg.dry_run).lower()})")
+    print(f"State:  {cfg.state_file} ({len(grace)} item(s) in Leaving Soon)")
+    if not grace:
+        return 0
+    for key, entry in sorted(grace.items()):
+        entered = parse_dt((entry or {}).get("entered_at")) or now
+        rem = max(0.0, cfg.grace_days - days_since(now, entered))
+        title = (entry or {}).get("title") or key
+        reason = (entry or {}).get("reason") or ""
+        size = format_bytes(int((entry or {}).get("size_bytes") or 0))
+        print(f"  {title} | {reason} | {rem:.1f}d left | {size}")
+    return 0
+
+
+def run(args: argparse.Namespace) -> int:
+    """Run one complete evaluation (and optional deletion) cycle."""
+    now = datetime.now(UTC)
+    cfg = load_config(Path(args.config))
+    if args.status:
+        return print_status(cfg, Path(args.config), now)
+
+    secrets = load_secrets(cfg)
+    jf = JellyfinClient(cfg.jellyfin_url, secrets.jellyfin_key)
+    radarr = RadarrClient(cfg.radarr_url, secrets.radarr_key)
+    sonarr = SonarrClient(cfg.sonarr_url, secrets.sonarr_key)
+    seerr = SeerrClient(cfg.seerr_url, secrets.seerr_key) if secrets.seerr_key else None
+
+    state = load_state(cfg.state_file)
+    inventory = fetch_inventory(jf, radarr, sonarr)
+    candidates, new_seen_watched = evaluate_library(cfg, inventory, state["seen_watched"], now)
+    grace_res = apply_grace_window(candidates, state, new_seen_watched, cfg.grace_days, now)
+
+    if args.dry_run:
+        print_dry_run_report(cfg, candidates, grace_res, verbose=args.verbose)
+        return 0
+
+    effective_dry_run = cfg.dry_run
+    deleted, would_delete, errors = execute_deletions(
+        grace_res["due_for_deletion"], cfg, radarr, sonarr, seerr, jf, dry_run=effective_dry_run
+    )
+
+    final_state = grace_res["new_state"]
+    for item in deleted:
+        final_state["grace"].pop(item.key, None)
+    save_state(cfg.state_file, final_state)
+
+    if cfg.leaving_soon_enabled:
+        try:
+            sync_leaving_soon(jf, inventory["admin_user_id"], cfg.leaving_soon_name, final_state)
+        except CleanError as exc:
+            print(f"WARNING: Leaving Soon sync failed: {exc}", file=sys.stderr)
+
+    if not args.no_notify:
+        msg = build_notification_text(
+            dry_run=effective_dry_run,
+            newly_entered=grace_res["newly_entered"],
+            deleted=deleted,
+            would_delete=would_delete,
+            saved_from_grace=grace_res["saved_from_grace"],
+            errors=errors,
+            grace_days=cfg.grace_days,
+        )
+        if msg:
+            send_notification(cfg.notify_cmd, msg, urgent=bool(errors))
+
+    return 1 if errors else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="homelab-media-clean",
+        description="Automated movie and finished TV-season retention for Jellyfin/Radarr/Sonarr/Seerr.",
+    )
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to INI config file.")
+    parser.add_argument("--dry-run", action="store_true", help="Read-only preview; changes nothing.")
+    parser.add_argument("--status", action="store_true", help="Show items currently in Leaving Soon.")
+    parser.add_argument("--verbose", action="store_true", help="Also print active waiting items in --dry-run.")
+    parser.add_argument("--no-notify", action="store_true", help="Skip Telegram notifications.")
+    args = parser.parse_args(argv)
+
+    if os.geteuid() != 0:
+        print("Run this with sudo.", file=sys.stderr)
+        return 2
+
+    if args.status or args.dry_run:
+        try:
+            return run(args)
+        except CleanError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another homelab-media-clean run is already active. Stopping.")
+            return 75
+        return run(args)
+    except CleanError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        lock_fh.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

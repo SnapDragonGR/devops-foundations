@@ -1,0 +1,9 @@
+[Unit]
+Description=Homelab media retention cleanup (Jellyfin, Radarr, Sonarr, Seerr)
+After=docker.service
+OnFailure=homelab-notify-failure@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homelab-media-clean
+SuccessExitStatus=75

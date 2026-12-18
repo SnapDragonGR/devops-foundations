@@ -253,6 +253,7 @@ backup_config() {
     add_path /etc/docker/daemon.json
     add_path /etc/firewalld
     add_path /etc/homelab
+    add_path /var/lib/homelab-media-clean
     add_path /etc/sudoers.d
     add_path /etc/homelab-agent
     add_path /etc/systemd/system/user-1001.slice.d
