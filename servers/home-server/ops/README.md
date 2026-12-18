@@ -93,3 +93,18 @@ For desktop-driven development (`gleb-fedora`), a dedicated read-only SSH key le
   ```
 - **Revoke:** remove that single key line from `/home/agent/.ssh/authorized_keys`. The interactive `ssh mcpc-agent` workflow stays intact alongside it as a fallback.
 
+### Local Qwen Read-Only Inspector (`mcpc-qwen`, Phase 2A)
+
+For unredacted secret/config/API diagnostics running 100% locally on `gleb-fedora`'s GPU (`Qwen4-35B-A3B` via Strata), a separate `qwenro` user is isolated from both `agent` and `gleb` with zero write or `docker` permissions:
+
+- **Install inspector, gate, SSH hardening, and sudoers:**
+  - `/usr/local/bin/homelab-qwen-inspect` (`0755`, `root:root`)
+  - `/usr/local/bin/homelab-qwen-ssh-gate` (`0755`, `root:root`)
+  - `/etc/ssh/sshd_config.d/qwenro.conf` (`0644`, `root:root`)
+  - `/etc/sudoers.d/homelab-qwen-inspect` (`0440`, `root:root`)
+- **Authorize dedicated read-only key:** `/home/qwenro/.ssh/authorized_keys` locked with:
+  ```text
+  from="192.168.31.202,100.64.0.0/10",restrict,command="/usr/local/bin/homelab-qwen-ssh-gate" <pubkey>
+  ```
+- **Kill switch / revoke:** `sudo pkill -u qwenro; sudo usermod -L qwenro && sudo rm -f /etc/sudoers.d/homelab-qwen-inspect` (or remove the key line from `/home/qwenro/.ssh/authorized_keys`).
+

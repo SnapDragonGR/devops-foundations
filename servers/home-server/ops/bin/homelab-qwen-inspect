@@ -1,0 +1,296 @@
+#!/bin/bash
+# homelab-qwen-inspect — Read-only unredacted server inspector for local Qwen (user qwenro).
+# Fixed allowlist, strict argument validation, syslog audit trail, zero mutations.
+set -euo pipefail
+set -f
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+readonly DOCKER=/usr/bin/docker
+readonly HOST_IP=192.168.31.218
+readonly CONFIG_DIR=/srv/media/config
+readonly REPO=/home/gleb/devops-foundations
+readonly MAIN_COMPOSE=/home/gleb/devops-foundations/servers/home-server/compose/docker-compose.yml
+readonly MC_COMPOSE=/home/gleb/devops-foundations/servers/mc-server/docker-compose.yml
+readonly RESTIC_ENV=/etc/homelab/restic.env
+readonly CALLER="${SUDO_USER:-$(id -un)}"
+
+QBIT_TMP=""
+cleanup_tmp() {
+  if [[ -n "$QBIT_TMP" && -d "$QBIT_TMP" ]]; then
+    rm -rf -- "$QBIT_TMP"
+  fi
+}
+trap cleanup_tmp EXIT
+
+log() { logger -t homelab-qwen-inspect -- "user=$CALLER $*" 2>/dev/null || true; }
+die() { echo "REFUSED: $*" >&2; log "refused: $*"; exit 2; }
+
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad name: $1"
+}
+
+container_exists() {
+  "$DOCKER" ps -a --format '{{.Names}}' | grep -Fx -- "$1" >/dev/null || die "no such container: $1"
+}
+
+valid_app() {
+  case "$1" in
+    sonarr|radarr|prowlarr|bazarr|jellyfin|seerr|audiobookshelf|cleanuparr|qbittorrent|gluetun|pihole|swag|fail2ban|recyclarr|maintainerr) ;;
+    *) die "app not on config allowlist: $1" ;;
+  esac
+}
+
+read_arr_api_key() {
+  local key
+  key="$(sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$CONFIG_DIR/$1/config.xml" 2>/dev/null | head -n 1)"
+  [[ -n "$key" ]] || die "could not read $1 API key"
+  printf '%s' "$key"
+}
+
+read_seerr_api_key() {
+  local key
+  key="$(jq -r '.main.apiKey // empty' "$CONFIG_DIR/seerr/settings.json" 2>/dev/null || true)"
+  [[ -n "$key" ]] || die "could not read seerr API key"
+  printf '%s' "$key"
+}
+
+read_env_val() {
+  local file="$1" var="$2" val
+  val="$(grep -m 1 "^${var}=" "$file" 2>/dev/null | cut -d= -f2- || true)"
+  if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+    val="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$val"
+}
+
+usage() {
+  cat <<'USAGE_EOF'
+homelab-qwen-inspect — unredacted read-only inspection for local Qwen (Phase 2A).
+  ps                              containers: name, image, status, ports
+  stats                           CPU and memory per container
+  logs <container> [1-500]        last N log lines (default 100, unredacted)
+  inspect <container>             docker inspect JSON
+  compose-config [main|mc]        resolved docker compose config
+  compose-check [main|mc]         validate docker compose syntax only
+  status                          homelab-status output
+  health                          full homelab-smoke-test (unredacted)
+  health-fast                     homelab-smoke-test --no-indexers (unredacted)
+  vpn-check                       VPN, IPv6 leak, port-forward, and qBit interface check
+  update-dry-run                  homelab-update --dry-run
+  media-clean-status              homelab-media-clean --status
+  media-clean-dry-run             homelab-media-clean --dry-run
+  firewall                        firewall-cmd --list-all-zones
+  ports                           ss -tulpn
+  timers                          homelab systemd timers
+  journal <unit> [1-300]          journalctl tail for allowlisted units
+  disk                            df -h / /srv/media/data
+  smart                           /dev/sda SMART health counters
+  drift                           last commit and git status in Gleb's MCPC repo
+  restic-snapshots                restic snapshots --compact (read-only)
+  env <target>                    read .env/conf (main|mc|media-clean|media-clean-conf)
+  config-list <app>               list files under /srv/media/config/<app>
+  config-read <app> <relpath>     read non-SQLite config file (<=256 KiB, max 64 KiB out)
+  api-get <service> <endpoint>    read-only GET against sonarr/radarr/prowlarr/seerr/jellyfin/qbittorrent
+USAGE_EOF
+}
+
+cmd="${1:-help}"
+log "args=$*"
+
+case "$cmd" in
+  help|-h|--help)
+    usage
+    ;;
+  ps)
+    "$DOCKER" ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+    ;;
+  stats)
+    "$DOCKER" stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+    ;;
+  logs)
+    name="${2:-}"; lines="${3:-100}"
+    [[ -n "$name" ]] || die "usage: logs <container> [1-500]"
+    valid_name "$name"; container_exists "$name"
+    [[ "$lines" =~ ^[0-9]{1,3}$ ]] && (( 10#$lines >= 1 && 10#$lines <= 500 )) || die "lines must be 1-500"
+    "$DOCKER" logs --tail "$lines" --timestamps "$name" 2>&1
+    ;;
+  inspect)
+    name="${2:-}"
+    [[ -n "$name" ]] || die "usage: inspect <container>"
+    valid_name "$name"; container_exists "$name"
+    "$DOCKER" inspect "$name"
+    ;;
+  compose-config)
+    target="${2:-main}"
+    case "$target" in
+      main) file="$MAIN_COMPOSE" ;;
+      mc)   file="$MC_COMPOSE" ;;
+      *) die "unknown compose target: $target (use main or mc)" ;;
+    esac
+    "$DOCKER" compose -f "$file" config
+    ;;
+  compose-check)
+    target="${2:-main}"
+    case "$target" in
+      main) file="$MAIN_COMPOSE" ;;
+      mc)   file="$MC_COMPOSE" ;;
+      *) die "unknown compose target: $target (use main or mc)" ;;
+    esac
+    "$DOCKER" compose -f "$file" config --quiet && echo "OK: $target compose config valid"
+    ;;
+  status)
+    /usr/local/bin/homelab-status 2>&1
+    ;;
+  health)
+    /usr/local/bin/homelab-smoke-test 2>&1
+    ;;
+  health-fast)
+    /usr/local/bin/homelab-smoke-test --no-indexers 2>&1
+    ;;
+  vpn-check)
+    /usr/local/bin/homelab-smoke-test --no-indexers 2>&1 | grep -E '^(OK|FAIL) +(vpn|ipv6-leak|port-forward)\b' || true
+    fwd="$("$DOCKER" exec gluetun cat /tmp/gluetun/forwarded_port 2>/dev/null | tr -dc '0-9' || true)"
+    printf 'gluetun forwarded_port: %s\n' "${fwd:-none}"
+    grep -iE '^Session\\Interface' "$CONFIG_DIR/qbittorrent/qBittorrent/qBittorrent.conf" 2>/dev/null || echo "(no Session\\Interface set)"
+    ;;
+  update-dry-run)
+    /usr/local/bin/homelab-update --dry-run 2>&1
+    ;;
+  media-clean-status)
+    /usr/local/bin/homelab-media-clean --status 2>&1
+    ;;
+  media-clean-dry-run)
+    /usr/local/bin/homelab-media-clean --dry-run 2>&1
+    ;;
+  firewall)
+    firewall-cmd --list-all-zones
+    ;;
+  ports)
+    ss -tulpn
+    ;;
+  timers)
+    systemctl list-timers --all --no-pager | grep -E 'NEXT|homelab|audiobook' || true
+    ;;
+  journal)
+    unit="${2:-}"; lines="${3:-100}"
+    case "$unit" in
+      homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
+      *) die "unit not on journal allowlist: ${unit:-none}" ;;
+    esac
+    [[ "$lines" =~ ^[0-9]{1,3}$ ]] && (( 10#$lines >= 1 && 10#$lines <= 300 )) || die "lines must be 1-300"
+    journalctl -u "$unit" -n "$lines" --no-pager
+    ;;
+  disk)
+    df -h / /srv/media/data
+    ;;
+  smart)
+    smartctl -A /dev/sda | awk 'NR<=7 || $1 ~ /^(ID#|5|187|188|193|197|198|199)$/'
+    ;;
+  drift)
+    echo "Last commit: $(runuser -u gleb -- git -C "$REPO" log -1 --format='%h %cr  %s')"
+    echo "Changed, not committed:"
+    runuser -u gleb -- git -C "$REPO" status --porcelain || echo "  (nothing)"
+    ;;
+  restic-snapshots)
+    (
+      set -a
+      # shellcheck disable=SC1090
+      . "$RESTIC_ENV"
+      set +a
+      export RESTIC_CACHE_DIR=/var/cache/homelab-restic
+      restic snapshots --compact
+    )
+    ;;
+  env)
+    target="${2:-}"
+    case "$target" in
+      main)             cat /srv/media/compose/.env ;;
+      mc)               cat /home/gleb/minecraft-fabric/.env ;;
+      media-clean)      cat /etc/homelab/media-clean.env ;;
+      media-clean-conf) cat /etc/homelab/media-clean.conf ;;
+      *) die "disallowed env target: ${target:-none}" ;;
+    esac
+    ;;
+  config-list)
+    app="${2:-}"
+    [[ -n "$app" ]] || die "usage: config-list <app>"
+    valid_app "$app"
+    [[ -d "$CONFIG_DIR/$app" ]] || die "config folder missing: $CONFIG_DIR/$app"
+    find "$CONFIG_DIR/$app" -maxdepth 3 \
+      \( -name cache -o -name transcodes -o -name MediaCover \) -prune \
+      -o -type f -printf '%P\n' | sort | head -n 300
+    ;;
+  config-read)
+    app="${2:-}"; rel="${3:-}"
+    [[ -n "$app" && -n "$rel" ]] || die "usage: config-read <app> <relpath>"
+    valid_app "$app"
+    [[ "$rel" =~ ^[A-Za-z0-9._/-]{1,120}$ ]] || die "invalid relpath"
+    [[ "$rel" != /* && "$rel" != *".."* ]] || die "path traversal or absolute path not allowed"
+    base_real="$(realpath -e -- "$CONFIG_DIR/$app" 2>/dev/null || true)"
+    target_real="$(realpath -e -- "$CONFIG_DIR/$app/$rel" 2>/dev/null || true)"
+    [[ -n "$base_real" && -n "$target_real" ]] || die "config path not found"
+    [[ "$target_real" == "$base_real/"* && -f "$target_real" ]] || die "invalid config file"
+    [[ "$(head -c 15 -- "$target_real" | tr -d '\0')" != "SQLite format 3" ]] || die "SQLite files are binary"
+    size="$(stat -c %s -- "$target_real")"
+    (( size <= 262144 )) || die "config file too large (${size} bytes; max 262144)"
+    head -c 65536 -- "$target_real"
+    ;;
+  api-get)
+    svc="${2:-}"; ep="${3:-}"
+    [[ -n "$svc" && -n "$ep" ]] || die "usage: api-get <service> <endpoint>"
+    [[ "$ep" =~ ^/[A-Za-z0-9._/?=\&%-]{1,200}$ ]] || die "invalid API endpoint"
+    [[ "$ep" != *".."* ]] || die "path traversal not allowed in endpoint"
+    case "$svc" in
+      sonarr)
+        key="$(read_arr_api_key sonarr)"
+        out="$(printf 'header = "X-Api-Key: %s"\n' "$key" | curl -fsS -m 15 --globoff -X GET --config - "http://${HOST_IP}:8989${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      radarr)
+        key="$(read_arr_api_key radarr)"
+        out="$(printf 'header = "X-Api-Key: %s"\n' "$key" | curl -fsS -m 15 --globoff -X GET --config - "http://${HOST_IP}:7878${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      prowlarr)
+        key="$(read_arr_api_key prowlarr)"
+        out="$(printf 'header = "X-Api-Key: %s"\n' "$key" | curl -fsS -m 15 --globoff -X GET --config - "http://${HOST_IP}:9696${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      seerr)
+        key="$(read_seerr_api_key)"
+        out="$(printf 'header = "X-Api-Key: %s"\n' "$key" | curl -fsS -m 15 --globoff -X GET --config - "http://${HOST_IP}:5055${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      jellyfin)
+        key="$(read_env_val /etc/homelab/media-clean.env JELLYFIN_API_KEY)"
+        [[ -n "$key" ]] || die "JELLYFIN_API_KEY missing in /etc/homelab/media-clean.env"
+        auth="MediaBrowser Token=\"${key}\", Client=\"homelab-qwen-inspect\", Device=\"MCPC\", DeviceId=\"mcpc-qwen-inspect\", Version=\"1.0\""
+        out="$(printf 'header = "Authorization: %s"\n' "$auth" | curl -fsS -m 15 --globoff -X GET --config - "http://${HOST_IP}:8096${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      qbittorrent)
+        [[ "$ep" =~ ^/api/v2/(app/(version|webapiVersion|buildInfo|preferences|defaultSavePath)|transfer/info|torrents/(info|properties|trackers|files|categories|tags)|sync/maindata|log/main)(\?.*)?$ ]] \
+          || die "qbittorrent endpoint not on read-only GET allowlist"
+        QBIT_TMP="$(mktemp -d /tmp/homelab-qwen-qbit.XXXXXX)"
+        chmod 700 "$QBIT_TMP"
+        read_env_val /srv/media/compose/.env QBIT_USER > "$QBIT_TMP/user"
+        read_env_val /srv/media/compose/.env QBIT_PASS > "$QBIT_TMP/pass"
+        [[ -s "$QBIT_TMP/user" && -s "$QBIT_TMP/pass" ]] || die "missing qBittorrent credentials in .env"
+        curl -fsS -m 10 -o /dev/null -c "$QBIT_TMP/cookie" \
+          -H "Referer: http://${HOST_IP}:8080" \
+          --data-urlencode "username@$QBIT_TMP/user" \
+          --data-urlencode "password@$QBIT_TMP/pass" \
+          "http://${HOST_IP}:8080/api/v2/auth/login"
+        out="$(curl -fsS -m 15 --globoff -b "$QBIT_TMP/cookie" -H "Referer: http://${HOST_IP}:8080" "http://${HOST_IP}:8080${ep}")"
+        printf '%s\n' "$out" | head -c 65536
+        ;;
+      *)
+        die "unknown API service: $svc"
+        ;;
+    esac
+    ;;
+  *)
+    die "unknown command: $cmd (try: help)"
+    ;;
+esac

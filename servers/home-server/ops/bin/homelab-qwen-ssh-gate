@@ -1,0 +1,104 @@
+#!/bin/bash
+# homelab-qwen-ssh-gate — SSH ForceCommand wrapper for read-only local Qwen inspection (qwenro).
+# Validates SSH_ORIGINAL_COMMAND strictly before invoking sudo /usr/local/bin/homelab-qwen-inspect.
+set -euo pipefail
+set -f
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+die() {
+  logger -t homelab-qwen-ssh-gate -- "user=$(id -un) refused: $*" 2>/dev/null || true
+  echo "REFUSED: $*" >&2
+  exit 2
+}
+
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad name: $1"
+}
+
+valid_app() {
+  case "$1" in
+    sonarr|radarr|prowlarr|bazarr|jellyfin|seerr|audiobookshelf|cleanuparr|qbittorrent|gluetun|pihole|swag|fail2ban|recyclarr|maintainerr) ;;
+    *) die "app not on config allowlist: $1" ;;
+  esac
+}
+
+raw="${SSH_ORIGINAL_COMMAND:-}"
+[[ -n "$raw" ]] || die "interactive shell disabled; pass a read-only homelab-qwen-inspect subcommand"
+(( ${#raw} <= 260 )) || die "command too long"
+[[ "$raw" =~ ^[A-Za-z0-9\ ._/?=\&%-]+$ ]] || die "disallowed characters in command"
+[[ "$raw" != *".."* ]] || die "path traversal ('..') not allowed"
+
+IFS=' ' read -r -a parts <<< "$raw"
+(( ${#parts[@]} >= 1 )) || die "empty command"
+
+cmd="${parts[0]}"
+case "$cmd" in
+  help|ps|stats|status|health|health-fast|vpn-check|update-dry-run|media-clean-status|media-clean-dry-run|firewall|ports|timers|disk|smart|drift|restic-snapshots)
+    (( ${#parts[@]} == 1 )) || die "unexpected arguments for $cmd"
+    ;;
+  logs)
+    (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: logs <container> [1-500]"
+    valid_name "${parts[1]}"
+    if (( ${#parts[@]} == 3 )); then
+      [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] && (( 10#${parts[2]} >= 1 && 10#${parts[2]} <= 500 )) \
+        || die "lines must be 1-500"
+    fi
+    ;;
+  inspect)
+    (( ${#parts[@]} == 2 )) || die "usage: inspect <container>"
+    valid_name "${parts[1]}"
+    ;;
+  compose-config|compose-check)
+    (( ${#parts[@]} == 1 || ${#parts[@]} == 2 )) || die "usage: $cmd [main|mc]"
+    if (( ${#parts[@]} == 2 )); then
+      [[ "${parts[1]}" == "main" || "${parts[1]}" == "mc" ]] || die "target must be main or mc"
+    fi
+    ;;
+  journal)
+    (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: journal <unit> [1-300]"
+    case "${parts[1]}" in
+      homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
+      *) die "unit not on journal allowlist: ${parts[1]}" ;;
+    esac
+    if (( ${#parts[@]} == 3 )); then
+      [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] && (( 10#${parts[2]} >= 1 && 10#${parts[2]} <= 300 )) \
+        || die "lines must be 1-300"
+    fi
+    ;;
+  env)
+    (( ${#parts[@]} == 2 )) || die "usage: env <main|mc|media-clean|media-clean-conf>"
+    case "${parts[1]}" in
+      main|mc|media-clean|media-clean-conf) ;;
+      *) die "disallowed env target: ${parts[1]}" ;;
+    esac
+    ;;
+  config-list)
+    (( ${#parts[@]} == 2 )) || die "usage: config-list <app>"
+    valid_app "${parts[1]}"
+    ;;
+  config-read)
+    (( ${#parts[@]} == 3 )) || die "usage: config-read <app> <relpath>"
+    valid_app "${parts[1]}"
+    [[ "${parts[2]}" =~ ^[A-Za-z0-9._/-]{1,120}$ ]] || die "invalid relpath"
+    [[ "${parts[2]}" != /* && "${parts[2]}" != *".."* ]] || die "invalid relpath"
+    ;;
+  api-get)
+    (( ${#parts[@]} == 3 )) || die "usage: api-get <service> <endpoint>"
+    case "${parts[1]}" in
+      sonarr|radarr|prowlarr|seerr|jellyfin|qbittorrent) ;;
+      *) die "unknown API service: ${parts[1]}" ;;
+    esac
+    [[ "${parts[2]}" =~ ^/[A-Za-z0-9._/?=\&%-]{1,200}$ ]] || die "invalid API endpoint"
+    [[ "${parts[2]}" != *".."* ]] || die "path traversal not allowed in endpoint"
+    if [[ "${parts[1]}" == "qbittorrent" ]]; then
+      [[ "${parts[2]}" =~ ^/api/v2/(app/(version|webapiVersion|buildInfo|preferences|defaultSavePath)|transfer/info|torrents/(info|properties|trackers|files|categories|tags)|sync/maindata|log/main)(\?.*)?$ ]] \
+        || die "qbittorrent endpoint not on read-only GET allowlist"
+    fi
+    ;;
+  *)
+    die "command not allowed over Qwen read-only SSH gate: $cmd"
+    ;;
+esac
+
+exec /usr/bin/sudo -n /usr/local/bin/homelab-qwen-inspect "${parts[@]}"
