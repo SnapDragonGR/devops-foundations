@@ -79,3 +79,17 @@ to `/srv/agent-outbox/`.
 - **Change agent settings:** edit the files in `/etc/homelab-agent/`, then run
   `sudo homelab-agent-sync install`.
 
+### Desktop Read-Only Telemetry Gate (`mcpc-agy`)
+
+For desktop-driven development (`gleb-fedora`), a dedicated read-only SSH key lets `mcpc-ctl` query `homelab-agent` telemetry without opening an interactive shell on MCPC (`restart` and `reset-config` are blocked at the gate):
+
+- **Install gate script:**
+  ```bash
+  sudo install -m 755 -o root -g root ~/devops-foundations/servers/home-server/ops/bin/homelab-agent-ssh-gate /usr/local/bin/homelab-agent-ssh-gate
+  ```
+- **Authorize dedicated read-only key:** append to `/home/agent/.ssh/authorized_keys`:
+  ```text
+  from="192.168.31.0/24,100.64.0.0/10",restrict,command="/usr/local/bin/homelab-agent-ssh-gate" <pubkey>
+  ```
+- **Revoke:** remove that single key line from `/home/agent/.ssh/authorized_keys`. The interactive `ssh mcpc-agent` workflow stays intact alongside it as a fallback.
+

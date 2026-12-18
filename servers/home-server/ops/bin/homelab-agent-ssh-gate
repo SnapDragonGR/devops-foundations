@@ -1,0 +1,46 @@
+#!/bin/bash
+# homelab-agent-ssh-gate — SSH ForceCommand wrapper for read-only desktop telemetry.
+# Validates SSH_ORIGINAL_COMMAND against the read-only subset of homelab-agent
+# (explicitly rejecting interactive shells, restart, and reset-config).
+set -euo pipefail
+set -f
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+die() {
+  logger -t homelab-agent-ssh-gate -- "user=$(id -un) refused: $*" 2>/dev/null || true
+  echo "REFUSED: $*" >&2
+  exit 2
+}
+
+raw="${SSH_ORIGINAL_COMMAND:-}"
+[[ -n "$raw" ]] || die "interactive shell disabled; pass a read-only homelab-agent subcommand"
+(( ${#raw} <= 120 )) || die "command too long"
+[[ "$raw" =~ ^[a-z0-9\ _-]+$ ]] || die "disallowed characters in command"
+
+IFS=' ' read -r -a parts <<< "$raw"
+(( ${#parts[@]} >= 1 )) || die "empty command"
+
+cmd="${parts[0]}"
+case "$cmd" in
+  help|ps|stats|status|health|vpn-check|disk|smart|timers|drift)
+    (( ${#parts[@]} == 1 )) || die "unexpected arguments for $cmd"
+    ;;
+  logs)
+    (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: logs <container> [1-500]"
+    [[ "${parts[1]}" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad container name: ${parts[1]}"
+    if (( ${#parts[@]} == 3 )); then
+      [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] && (( 10#${parts[2]} >= 1 && 10#${parts[2]} <= 500 )) \
+        || die "lines must be 1-500"
+    fi
+    ;;
+  checksum)
+    (( ${#parts[@]} == 2 )) || die "usage: checksum <name>"
+    [[ "${parts[1]}" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad script name: ${parts[1]}"
+    ;;
+  *)
+    die "command not allowed over read-only SSH gate: $cmd"
+    ;;
+esac
+
+exec /usr/bin/sudo -n /usr/local/bin/homelab-agent "${parts[@]}"
