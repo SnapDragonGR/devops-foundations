@@ -6,3 +6,8 @@ AGENTS.md
 GEMINI.md
 .agents/
 .agent/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+

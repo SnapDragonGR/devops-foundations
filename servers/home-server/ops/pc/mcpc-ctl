@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# mcpc-ctl — Thin read-only transport wrapper for MCPC telemetry.
+# Enforces transport safety (charset, length, no '..') and safe b64 path encoding;
+# homelab-agent-ssh-gate on MCPC is the single authoritative command allowlist.
+set -euo pipefail
+set -f
+
+RO_DIR="${MCPC_RO_DIR:-$HOME/.local/share/mcpc-agent-ro}"
+MCPC_LAN_HOST="192.168.31.218"
+MCPC_TS_HOST=""
+MCPC_PORT="22"
+MCPC_USER="agent"
+
+if [ -r "$RO_DIR/host.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        fi
+        case "$key" in
+            MCPC_LAN_HOST) MCPC_LAN_HOST="$val" ;;
+            MCPC_TS_HOST)  MCPC_TS_HOST="$val" ;;
+            MCPC_PORT)     MCPC_PORT="$val" ;;
+            MCPC_USER)     MCPC_USER="$val" ;;
+        esac
+    done < "$RO_DIR/host.env"
+fi
+
+if [ "$#" -eq 0 ]; then
+    cat >&2 <<'EOF'
+Usage: mcpc-ctl <command> [args...]
+Run 'mcpc-ctl help' for the live server command list.
+EOF
+    exit 2
+fi
+
+args=("$@")
+cmd="${args[0]}"
+
+if [[ "$cmd" == "media-list" || "$cmd" == "media-probe" ]] && [ "${#args[@]}" -eq 2 ]; then
+    raw_path="${args[1]}"
+    [[ -n "$raw_path" ]] || {
+        echo "REFUSED: empty media path" >&2
+        exit 2
+    }
+    [[ "$raw_path" != *".."* ]] || {
+        echo "REFUSED: path traversal ('..') not allowed" >&2
+        exit 2
+    }
+    if ! [[ "$raw_path" =~ ^(b64:[A-Za-z0-9_-]+=*|[A-Za-z0-9._/-]+)$ ]]; then
+        encoded="$(printf '%s' "$raw_path" | base64 | tr -d '\r\n' | tr '+/' '-_')"
+        args[1]="b64:${encoded}"
+    fi
+fi
+
+for arg in "${args[@]}"; do
+    [[ -n "$arg" ]] || {
+        echo "REFUSED: empty argument not allowed" >&2
+        exit 2
+    }
+    [[ "$arg" != *".."* ]] || {
+        echo "REFUSED: path traversal ('..') not allowed" >&2
+        exit 2
+    }
+    if [[ "$arg" =~ [[:space:]] ]]; then
+        echo "REFUSED: whitespace not allowed inside argument '$arg'" >&2
+        exit 2
+    fi
+done
+
+IFS=' '
+cmd_str="${args[*]}"
+unset IFS
+
+(( ${#cmd_str} <= 320 )) || {
+    echo "REFUSED: command too long (${#cmd_str} > 320 chars)" >&2
+    exit 2
+}
+[[ "$cmd_str" =~ ^[A-Za-z0-9\ ._:/=-]+$ ]] || {
+    echo "REFUSED: disallowed characters in command" >&2
+    exit 2
+}
+
+if [ ! -r "$RO_DIR/id_ed25519" ]; then
+    echo "ERROR: Missing read-only key at $RO_DIR/id_ed25519. Run ~/Projects/fleet-ops/scripts/18-mcpc-agy-setup.sh." >&2
+    exit 1
+fi
+if [ ! -s "$RO_DIR/known_hosts" ]; then
+    echo "ERROR: $RO_DIR/known_hosts is empty. Pin MCPC's host key first (ssh-keyscan -H $MCPC_LAN_HOST >> $RO_DIR/known_hosts)." >&2
+    exit 1
+fi
+[[ "$MCPC_PORT" =~ ^[0-9]+$ ]] || {
+    echo "ERROR: Invalid MCPC_PORT in $RO_DIR/host.env: $MCPC_PORT" >&2
+    exit 1
+}
+
+run_ssh() {
+    local host="$1" timeout="$2" payload="$3"
+    /usr/bin/ssh \
+        -F /dev/null \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o "IdentityFile=$RO_DIR/id_ed25519" \
+        -o "UserKnownHostsFile=$RO_DIR/known_hosts" \
+        -o StrictHostKeyChecking=yes \
+        -o ForwardAgent=no \
+        -o ForwardX11=no \
+        -o ClearAllForwardings=yes \
+        -o "ConnectTimeout=$timeout" \
+        -p "$MCPC_PORT" \
+        "${MCPC_USER}@${host}" -- "$payload"
+}
+
+rc=0
+run_ssh "$MCPC_LAN_HOST" 5 "$cmd_str" || rc=$?
+if [ "$rc" -eq 255 ] && [ -n "$MCPC_TS_HOST" ] && [ "$MCPC_TS_HOST" != "$MCPC_LAN_HOST" ]; then
+    run_ssh "$MCPC_TS_HOST" 8 "$cmd_str"
+    exit $?
+fi
+exit "$rc"

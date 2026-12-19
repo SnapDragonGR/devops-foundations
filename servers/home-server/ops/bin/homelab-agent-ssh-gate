@@ -1,7 +1,7 @@
 #!/bin/bash
-# homelab-agent-ssh-gate — SSH ForceCommand wrapper for read-only desktop telemetry.
-# Validates SSH_ORIGINAL_COMMAND against the read-only subset of homelab-agent
-# (explicitly rejecting interactive shells, restart, and reset-config).
+# homelab-agent-ssh-gate — Authoritative SSH ForceCommand wrapper for read-only desktop telemetry.
+# Validates SSH_ORIGINAL_COMMAND strictly against the remote read-only allowlist
+# (explicitly rejecting interactive shells, restart, reset-config, and unknown commands).
 set -euo pipefail
 set -f
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -13,22 +13,81 @@ die() {
   exit 2
 }
 
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad name: $1"
+}
+
+valid_media_arg() {
+  local arg="$1"
+  [[ -n "$arg" ]] || die "empty media path"
+  [[ "$arg" != /* && "$arg" != *".."* ]] || die "invalid media path"
+  [[ "$arg" =~ ^(b64:[A-Za-z0-9_-]{1,260}={0,2}|[A-Za-z0-9._/-]{1,200})$ ]] || die "invalid media path token"
+}
+
+print_remote_help() {
+  cat <<'EOF'
+Usage: mcpc-ctl <command> [args...]
+
+Read-only MCPC telemetry commands (enforced by homelab-agent-ssh-gate):
+  help                          Show this help
+  ps                            Containers: name, image, status
+  stats                         CPU and memory per container
+  logs <container> [1-500]      Last N log lines (default 100, scrubbed)
+  container-meta <container>    Safe container runtime metadata (no env)
+  status                        Last backup, last update, snapshots, quarantine
+  health                        Full homelab-smoke-test (scrubbed)
+  health-fast                   homelab-smoke-test --no-indexers (scrubbed)
+  vpn-check                     VPN checks + safe Gluetun/qBittorrent summary
+  compose-check [main|mc]       Validate docker compose syntax
+  update-dry-run                homelab-update --dry-run
+  media-clean-status            homelab-media-clean --status
+  media-clean-dry-run           homelab-media-clean --dry-run
+  journal <unit> [1-300]        Journal tail for allowlisted units (scrubbed)
+  firewall                      firewall-cmd --list-all-zones (scrubbed)
+  ports                         ss -tulpn (scrubbed)
+  disk                          Free disk space on / and /srv/media/data
+  smart                         /dev/sda SMART health counters
+  timers                        Homelab systemd timers
+  drift                         Uncommitted file names in Gleb's MCPC repo
+  checksum <name>               SHA-256 of /usr/local/bin/homelab-<name>
+  recyclarr-config              Projected Recyclarr profiles & custom formats
+  arr-config <radarr|sonarr>    Projected quality profiles, clients, indexers, health
+  radarr-library                Projected Radarr movies, profiles & mediaInfo
+  sonarr-library                Projected Sonarr series & profile summary
+  sonarr-episodes <id> [season] Projected Sonarr episode files & mediaInfo
+  arr-queue <radarr|sonarr>     Projected active/stalled download queue
+  bazarr-config                 Projected Bazarr settings, providers & lang profiles
+  seerr-config                  Projected Seerr Radarr/Sonarr default profiles
+  jellyfin-encoding             Projected Jellyfin hardware/subtitle config
+  jellyfin-transcodes [1-10]    Structured summary of recent FFmpeg transcode logs
+  media-list [subdir]           List entries under /srv/media/data/media
+  media-probe <relpath>         ffprobe stream/subtitle summary + sidecars
+  prowlarr-indexers             Projected Prowlarr indexer status (no URLs/keys)
+EOF
+}
+
 raw="${SSH_ORIGINAL_COMMAND:-}"
 [[ -n "$raw" ]] || die "interactive shell disabled; pass a read-only homelab-agent subcommand"
-(( ${#raw} <= 120 )) || die "command too long"
-[[ "$raw" =~ ^[a-z0-9\ _-]+$ ]] || die "disallowed characters in command"
+(( ${#raw} <= 320 )) || die "command too long"
+[[ "$raw" =~ ^[A-Za-z0-9\ ._:/=-]+$ ]] || die "disallowed characters in command"
+[[ "$raw" != *".."* ]] || die "path traversal ('..') not allowed"
 
 IFS=' ' read -r -a parts <<< "$raw"
 (( ${#parts[@]} >= 1 )) || die "empty command"
 
 cmd="${parts[0]}"
 case "$cmd" in
-  help|ps|stats|status|health|vpn-check|disk|smart|timers|drift)
+  help|-h|--help)
+    (( ${#parts[@]} == 1 )) || die "unexpected arguments for $cmd"
+    print_remote_help
+    exit 0
+    ;;
+  ps|stats|status|health|health-fast|vpn-check|disk|smart|timers|drift|update-dry-run|media-clean-status|media-clean-dry-run|firewall|ports|recyclarr-config|radarr-library|sonarr-library|bazarr-config|seerr-config|jellyfin-encoding|prowlarr-indexers)
     (( ${#parts[@]} == 1 )) || die "unexpected arguments for $cmd"
     ;;
   logs)
     (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: logs <container> [1-500]"
-    [[ "${parts[1]}" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad container name: ${parts[1]}"
+    valid_name "${parts[1]}"
     if (( ${#parts[@]} == 3 )); then
       [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] && (( 10#${parts[2]} >= 1 && 10#${parts[2]} <= 500 )) \
         || die "lines must be 1-500"
@@ -36,7 +95,59 @@ case "$cmd" in
     ;;
   checksum)
     (( ${#parts[@]} == 2 )) || die "usage: checksum <name>"
-    [[ "${parts[1]}" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || die "bad script name: ${parts[1]}"
+    valid_name "${parts[1]}"
+    ;;
+  container-meta)
+    (( ${#parts[@]} == 2 )) || die "usage: container-meta <container>"
+    valid_name "${parts[1]}"
+    ;;
+  compose-check)
+    (( ${#parts[@]} == 1 || ${#parts[@]} == 2 )) || die "usage: compose-check [main|mc]"
+    if (( ${#parts[@]} == 2 )); then
+      [[ "${parts[1]}" == "main" || "${parts[1]}" == "mc" ]] || die "target must be main or mc"
+    fi
+    ;;
+  journal)
+    (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: journal <unit> [1-300]"
+    case "${parts[1]}" in
+      homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
+      *) die "unit not on journal allowlist: ${parts[1]}" ;;
+    esac
+    if (( ${#parts[@]} == 3 )); then
+      [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] && (( 10#${parts[2]} >= 1 && 10#${parts[2]} <= 300 )) \
+        || die "lines must be 1-300"
+    fi
+    ;;
+  arr-config|arr-queue)
+    (( ${#parts[@]} == 2 )) || die "usage: $cmd <radarr|sonarr>"
+    [[ "${parts[1]}" == "radarr" || "${parts[1]}" == "sonarr" ]] || die "app must be radarr or sonarr"
+    ;;
+  sonarr-episodes)
+    (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: sonarr-episodes <series_id> [season]"
+    [[ "${parts[1]}" =~ ^[0-9]{1,6}$ ]] && (( 10#${parts[1]} >= 1 )) || die "invalid series_id: ${parts[1]}"
+    if (( ${#parts[@]} == 3 )); then
+      [[ "${parts[2]}" =~ ^[0-9]{1,3}$ ]] || die "invalid season: ${parts[2]}"
+    fi
+    ;;
+  jellyfin-transcodes)
+    (( ${#parts[@]} == 1 || ${#parts[@]} == 2 )) || die "usage: jellyfin-transcodes [1-10]"
+    if (( ${#parts[@]} == 2 )); then
+      [[ "${parts[1]}" =~ ^[0-9]{1,2}$ ]] && (( 10#${parts[1]} >= 1 && 10#${parts[1]} <= 10 )) \
+        || die "count must be 1-10"
+    fi
+    ;;
+  media-list)
+    (( ${#parts[@]} == 1 || ${#parts[@]} == 2 )) || die "usage: media-list [subdir]"
+    if (( ${#parts[@]} == 2 )); then
+      valid_media_arg "${parts[1]}"
+    fi
+    ;;
+  media-probe)
+    (( ${#parts[@]} == 2 )) || die "usage: media-probe <relpath>"
+    valid_media_arg "${parts[1]}"
+    ;;
+  restart|reset-config)
+    die "command '$cmd' is local-only and disabled over remote SSH gate"
     ;;
   *)
     die "command not allowed over read-only SSH gate: $cmd"

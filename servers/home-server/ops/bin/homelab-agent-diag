@@ -1,0 +1,1894 @@
+#!/usr/bin/env python3
+"""homelab-agent-diag - fail-closed, allowlist-projected MCPC diagnostics.
+
+Invoked by homelab-agent after SSH gate validation. Every subcommand:
+  1. Projects ONLY explicitly allowlisted fields from local configs, APIs, or
+     media probes (aborts fail-closed with zero stdout on parse/schema error).
+  2. Applies deterministic Layer 2 scrubbing (DOMAIN, EMAIL, Tailscale CGNAT,
+     public IPv4, global IPv6, bearer/key patterns, 32+ hex tokens).
+  3. Runs a Layer 3 exact-value secret tripwire over rendered JSON before
+     emitting a single byte to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import http.cookiejar
+import ipaddress
+import json
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+import subprocess
+import sys
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+import yaml
+
+
+APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+B64_PART_RE = re.compile(r"^[A-Za-z0-9_-]{1,260}={0,2}$")
+PLAIN_MEDIA_REL_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+ENV_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|PASS|PASSWORD|SECRET|APIKEY|API_KEY)$|^RESTIC_PASSWORD$|^TELEGRAM_BOT_TOKEN$",
+    re.IGNORECASE,
+)
+YAML_SECRET_KEY_RE = re.compile(
+    r"^(?:apikey|api_key|password|passwd|pass|token|secret|auth_key)$"
+    r"|(?:_apikey|_api_key|_password|_passwd|_token|_secret)$",
+    re.IGNORECASE,
+)
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+BEARER_RE = re.compile(r"(?i)(bearer\s+)\S+")
+KV_SECRET_RE = re.compile(
+    r"(?i)((?:api[_-]?key|apikey|token|password|passwd|passkey|passphrase|"
+    r"secret(?:_key)?|authorization|private[_-]?key|webhook)"
+    r"[\"']?\s*[:=]\s*[\"']?)"
+    r"(?!(?:true|false|null)\b|\[(?:REDACTED|HEX|DOMAIN|EMAIL|PUBLIC-IP|TAILSCALE-IP|PUBLIC-IPv6|SECRET_REF)\])"
+    r"[^\"'\s&,;<}\]]+"
+)
+XML_SECRET_RE = re.compile(r"(?i)(<(?:api[_-]?key|password|passwd|token|secret)>)[^<]+")
+HEX32_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9.])")
+IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9:.])"
+    r"(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}(?:%[A-Za-z0-9_.-]+)?"
+    r"(?![A-Za-z0-9:.])"
+)
+URL_WITH_QUERY_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+TAILSCALE_NET = ipaddress.IPv4Network("100.64.0.0/10")
+SAFE_IPV4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("0.0.0.0/8"),
+)
+SAFE_IPV6_NETS = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fc00::/7"),
+)
+
+SIDECAR_SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"}
+TRANSCODE_ALLOWED_FLAGS = {
+    "cuda",
+    "nvenc",
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "cuvid",
+    "h264_cuvid",
+    "hevc_cuvid",
+    "libx264",
+    "libx265",
+    "overlay_cuda",
+    "overlay",
+    "subtitles",
+    "tonemap_cuda",
+    "scale_cuda",
+}
+
+BAZARR_ALLOWED_GENERAL_KEYS = (
+    "use_embedded_subs",
+    "embedded_subs_show_desired",
+    "embedded_subtitles_parser",
+    "ignore_pgs_subs",
+    "ignore_vobsub_subs",
+    "ignore_ass_subs",
+    "single_language",
+    "minimum_score",
+    "minimum_score_movie",
+    "use_postprocessing",
+    "use_sonarr",
+    "use_radarr",
+    "enabled_providers",
+    "serie_default_enabled",
+    "serie_default_profile",
+    "movie_default_enabled",
+    "movie_default_profile",
+    "adaptive_searching",
+    "upgrade_subs",
+    "days_to_upgrade_subs",
+)
+
+SEERR_ALLOWED_SERVER_KEYS = (
+    "id",
+    "name",
+    "activeProfileId",
+    "activeProfileName",
+    "activeDirectory",
+    "isDefault",
+    "is4k",
+    "minimumAvailability",
+    "enableScan",
+    "tagRequests",
+    "isExternal",
+)
+
+JELLYFIN_ALLOWED_SCALAR_TAGS = (
+    "HardwareAccelerationType",
+    "EnableHardwareEncoding",
+    "AllowHevcEncoding",
+    "AllowAv1Encoding",
+    "EnableSubtitleExtraction",
+    "EnableDecodingColorDepth10Hevc",
+    "EnableDecodingColorDepth10Vp9",
+    "EnableDecodingColorDepth10HevcRext",
+    "EnableDecodingColorDepth12HevcRext",
+    "EnableTonemapping",
+    "EnableVppTonemapping",
+    "TonemappingAlgorithm",
+    "TonemappingMode",
+    "EnableFallbackFont",
+    "EncoderPreset",
+    "TranscodingTempPath",
+    "EnableThrottling",
+    "ThrottleDelaySeconds",
+)
+
+QBIT_ALLOWED_PREF_KEYS = (
+    "listen_port",
+    "current_interface_name",
+    "current_network_interface",
+    "max_ratio_enabled",
+    "max_ratio",
+    "max_seeding_time_enabled",
+    "max_seeding_time",
+    "max_ratio_act",
+    "dht",
+    "pex",
+    "lsd",
+    "dl_limit",
+    "up_limit",
+    "save_path",
+    "temp_path_enabled",
+    "temp_path",
+    "incomplete_files_ext",
+    "queueing_enabled",
+    "max_active_downloads",
+    "max_active_uploads",
+    "max_active_torrents",
+)
+
+
+class DiagError(RuntimeError):
+    """Fail-closed diagnostic error that aborts before any stdout emission."""
+
+
+class _RecyclarrLoader(yaml.SafeLoader):
+    """SafeLoader subclass supporting only Recyclarr !secret references."""
+
+
+def _construct_recyclarr_secret(loader: yaml.Loader, node: yaml.Node) -> str:
+    if isinstance(node, yaml.ScalarNode):
+        _ = loader.construct_scalar(node)
+    return "[SECRET_REF]"
+
+
+_RecyclarrLoader.add_constructor("!secret", _construct_recyclarr_secret)
+
+
+@dataclass(frozen=True)
+class DiagEnv:
+    """Runtime path and service configuration (overridable for unit tests)."""
+
+    host_ip: str = "192.168.31.218"
+    config_dir: Path = Path("/srv/media/config")
+    media_root: Path = Path("/srv/media/data/media")
+    jellyfin_media_mount: str = "/data/media"
+    main_env: Path = Path("/srv/media/compose/.env")
+    mc_env: Path = Path("/home/gleb/minecraft-fabric/.env")
+    media_clean_env: Path = Path("/etc/homelab/media-clean.env")
+    restic_env: Path = Path("/etc/homelab/restic.env")
+    notify_env: Path = Path("/etc/homelab/notify.env")
+    docker_bin: str = "/usr/bin/docker"
+    timeout_s: float = 15.0
+    max_output_bytes: int = 65536
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from an env file without executing shell code."""
+    if not path.is_file():
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="strict").splitlines()
+    except OSError:
+        return {}
+
+    parsed: dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            parsed[key] = val
+    return parsed
+
+
+def _read_arr_api_key(config_dir: Path, app: str) -> str:
+    xml_path = config_dir / app / "config.xml"
+    try:
+        tree = ET.parse(xml_path)
+        node = tree.getroot().find("ApiKey")
+        key = (node.text or "").strip() if node is not None else ""
+    except (OSError, ET.ParseError) as exc:
+        raise DiagError(f"Could not read {app} API key: {exc}") from exc
+    if not key:
+        raise DiagError(f"Empty {app} API key")
+    return key
+
+
+def _read_yaml_file(path: Path, *, allow_recyclarr_secret: bool = False) -> Any:
+    if not path.is_file():
+        raise DiagError(f"YAML file not found: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8")
+        loader = _RecyclarrLoader if allow_recyclarr_secret else yaml.SafeLoader
+        return yaml.load(raw, Loader=loader)
+    except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise DiagError(f"Failed parsing YAML {path.name}: {exc}") from exc
+
+
+def _read_json_file(path: Path) -> Any:
+    if not path.is_file():
+        raise DiagError(f"JSON file not found: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DiagError(f"Failed parsing JSON {path.name}: {exc}") from exc
+
+
+def _collect_yaml_secrets(node: Any, out: set[str], *, all_strings: bool = False) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_str = str(k)
+            is_secret_key = all_strings or bool(YAML_SECRET_KEY_RE.search(key_str))
+            if isinstance(v, str):
+                s = v.strip()
+                if is_secret_key and len(s) >= 8 and s != "[SECRET_REF]":
+                    out.add(s)
+            else:
+                _collect_yaml_secrets(v, out, all_strings=is_secret_key)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, str):
+                s = item.strip()
+                if all_strings and len(s) >= 8 and s != "[SECRET_REF]":
+                    out.add(s)
+            else:
+                _collect_yaml_secrets(item, out, all_strings=all_strings)
+
+
+def collect_secret_values(env: DiagEnv) -> set[str]:
+    """Collect ONLY genuine secret strings (>= 8 chars) for Layer 3 tripwire."""
+    secrets: set[str] = set()
+
+    for env_path in (env.main_env, env.mc_env, env.media_clean_env, env.restic_env, env.notify_env):
+        for key, val in _parse_env_file(env_path).items():
+            if ENV_SECRET_KEY_RE.search(key):
+                cleaned = val.strip()
+                if len(cleaned) >= 8:
+                    secrets.add(cleaned)
+
+    for app in ("sonarr", "radarr", "prowlarr"):
+        xml_path = env.config_dir / app / "config.xml"
+        if xml_path.is_file():
+            try:
+                node = ET.parse(xml_path).getroot().find("ApiKey")
+                key = (node.text or "").strip() if node is not None else ""
+                if len(key) >= 8:
+                    secrets.add(key)
+            except (OSError, ET.ParseError):
+                pass
+
+    seerr_path = env.config_dir / "seerr/settings.json"
+    if seerr_path.is_file():
+        try:
+            data = json.loads(seerr_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                main_key = str((data.get("main") or {}).get("apiKey") or "").strip()
+                if len(main_key) >= 8:
+                    secrets.add(main_key)
+                for sec in ("radarr", "sonarr"):
+                    for entry in data.get(sec) or []:
+                        if isinstance(entry, dict):
+                            k = str(entry.get("apiKey") or "").strip()
+                            if len(k) >= 8:
+                                secrets.add(k)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    bazarr_cfg = env.config_dir / "bazarr/config/config.yaml"
+    if bazarr_cfg.is_file():
+        try:
+            parsed = yaml.safe_load(bazarr_cfg.read_text(encoding="utf-8"))
+            _collect_yaml_secrets(parsed, secrets, all_strings=False)
+        except (OSError, yaml.YAMLError, UnicodeDecodeError):
+            pass
+
+    recyclarr_secrets = env.config_dir / "recyclarr/secrets.yaml"
+    if recyclarr_secrets.is_file():
+        try:
+            parsed = yaml.safe_load(recyclarr_secrets.read_text(encoding="utf-8"))
+            _collect_yaml_secrets(parsed, secrets, all_strings=True)
+        except (OSError, yaml.YAMLError, UnicodeDecodeError):
+            pass
+
+    recyclarr_yml = env.config_dir / "recyclarr/recyclarr.yml"
+    if recyclarr_yml.is_file():
+        try:
+            parsed = yaml.load(recyclarr_yml.read_text(encoding="utf-8"), Loader=_RecyclarrLoader)
+            _collect_yaml_secrets(parsed, secrets, all_strings=False)
+        except (OSError, yaml.YAMLError, UnicodeDecodeError):
+            pass
+
+    return secrets
+
+
+def _classify_ipv4(ip: ipaddress.IPv4Address) -> str | None:
+    if any(ip in net for net in SAFE_IPV4_NETS):
+        return None
+    if ip in TAILSCALE_NET:
+        return "[TAILSCALE-IP]"
+    return "[PUBLIC-IP]"
+
+
+def _scrub_ipv4_match(match: re.Match[str]) -> str:
+    token = match.group(0)
+    try:
+        ip = ipaddress.IPv4Address(token)
+    except ValueError:
+        return token
+    replacement = _classify_ipv4(ip)
+    return replacement if replacement is not None else token
+
+
+def _scrub_ipv6_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    addr_part = raw.split("%", 1)[0]
+    try:
+        ip = ipaddress.IPv6Address(addr_part)
+    except ValueError:
+        return raw
+    if ip.ipv4_mapped is not None:
+        mapped_rep = _classify_ipv4(ip.ipv4_mapped)
+        if mapped_rep is None:
+            return raw
+        if mapped_rep == "[TAILSCALE-IP]":
+            return "[TAILSCALE-IP]"
+        return "[PUBLIC-IPv6]"
+    if any(ip in net for net in SAFE_IPV6_NETS):
+        return raw
+    return "[PUBLIC-IPv6]"
+
+
+def scrub_text(text: str, *, domain: str = "", email: str = "", scrub_hex: bool = True) -> str:
+    """Apply deterministic Layer 2 scrubbing to a single string."""
+    out = text
+    if email:
+        out = re.sub(re.escape(email), "[EMAIL]", out, flags=re.IGNORECASE)
+    out = EMAIL_RE.sub("[EMAIL]", out)
+    if domain:
+        out = re.sub(re.escape(domain), "[DOMAIN]", out, flags=re.IGNORECASE)
+    out = BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = KV_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = XML_SECRET_RE.sub(r"\1[REDACTED]", out)
+    if scrub_hex:
+        out = HEX32_RE.sub("[HEX]", out)
+    out = IPV6_CANDIDATE_RE.sub(_scrub_ipv6_match, out)
+    out = IPV4_CANDIDATE_RE.sub(_scrub_ipv4_match, out)
+    return out
+
+
+def scrub_value(
+    value: Any,
+    *,
+    domain: str = "",
+    email: str = "",
+    scrub_hex: bool = True,
+    skip_hex_keys: frozenset[str] = frozenset(),
+) -> Any:
+    """Recursively scrub strings inside projected data structures."""
+    if isinstance(value, str):
+        return scrub_text(value, domain=domain, email=email, scrub_hex=scrub_hex)
+    if isinstance(value, list):
+        return [
+            scrub_value(item, domain=domain, email=email, scrub_hex=scrub_hex, skip_hex_keys=skip_hex_keys)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            (scrub_text(k, domain=domain, email=email) if isinstance(k, str) else k): scrub_value(
+                v,
+                domain=domain,
+                email=email,
+                scrub_hex=(False if str(k) in skip_hex_keys else scrub_hex),
+                skip_hex_keys=skip_hex_keys,
+            )
+            for k, v in value.items()
+        }
+    return value
+
+
+def finalize_json(
+    payload: Any,
+    env: DiagEnv,
+    *,
+    list_key: str | None = None,
+    skip_hex_keys: frozenset[str] = frozenset(),
+) -> str:
+    """Apply Layer 2 scrubbing, 64 KiB cap, and Layer 3 secret tripwire."""
+    main_vars = _parse_env_file(env.main_env)
+    domain = main_vars.get("DOMAIN", "").strip()
+    email = main_vars.get("EMAIL", "").strip()
+    secrets = collect_secret_values(env)
+
+    scrubbed = scrub_value(payload, domain=domain, email=email, skip_hex_keys=skip_hex_keys)
+    rendered = json.dumps(scrubbed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    if len(rendered.encode("utf-8")) > env.max_output_bytes and list_key and isinstance(scrubbed, dict):
+        items = scrubbed.get(list_key)
+        if isinstance(items, list):
+            while len(rendered.encode("utf-8")) > env.max_output_bytes and items:
+                new_len = max(0, (len(items) * 3) // 4)
+                if new_len == len(items):
+                    new_len = len(items) - 1
+                items = items[:new_len]
+                scrubbed[list_key] = items
+                scrubbed["returned_count"] = len(items)
+                scrubbed["truncated"] = True
+                rendered = json.dumps(scrubbed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    if len(rendered.encode("utf-8")) > env.max_output_bytes:
+        raise DiagError(f"Output exceeds {env.max_output_bytes} byte cap")
+
+    for secret in secrets:
+        if secret in rendered:
+            raise DiagError("output blocked by secret tripwire")
+
+    return rendered
+
+
+def _default_http_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout_s: float = 15.0,
+) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", **(headers or {})}, method="GET")
+    parsed = urllib.parse.urlparse(url)
+    safe_target = f"{parsed.netloc}{parsed.path}"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+            if not raw:
+                return None
+            return json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise DiagError(f"HTTP {exc.code} on GET {safe_target}") from exc
+    except urllib.error.URLError as exc:
+        raise DiagError(f"Connection error on GET {safe_target}: {exc.reason}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DiagError(f"Invalid JSON on GET {safe_target}: {exc}") from exc
+
+
+HttpGetFn = Callable[[str, dict[str, str] | None], Any]
+SubprocessFn = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+
+def _default_run_cmd(argv: list[str], *, timeout_s: float = 20.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DiagError(f"Command failed ({argv[0]}): {exc}") from exc
+
+
+def _as_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
+def _as_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _as_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _bytes_to_gb(val: Any) -> float:
+    n = _as_float(val) or 0.0
+    return round(n / (1024 ** 3), 2)
+
+
+def _bytes_to_mb(val: Any) -> float:
+    n = _as_float(val) or 0.0
+    return round(n / (1024 ** 2), 2)
+
+
+def _project_scalar_mapping(node: Any) -> dict[str, Any]:
+    if not isinstance(node, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in node.items():
+        if isinstance(v, (str, bool, int, float)) and not YAML_SECRET_KEY_RE.search(str(k)):
+            out[str(k)] = v
+        elif isinstance(v, dict):
+            sub = _project_scalar_mapping(v)
+            if sub:
+                out[str(k)] = sub
+    return out
+
+
+def _project_recyclarr_qualities(items: Any) -> list[Any]:
+    if not isinstance(items, list):
+        return []
+    out: list[Any] = []
+    for item in items:
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict):
+            entry: dict[str, Any] = {}
+            if isinstance(item.get("name"), str):
+                entry["name"] = item["name"]
+            if isinstance(item.get("enabled"), bool):
+                entry["enabled"] = item["enabled"]
+            if isinstance(item.get("qualities"), list):
+                entry["qualities"] = [str(q) for q in item["qualities"] if isinstance(q, str)]
+            if entry:
+                out.append(entry)
+    return out
+
+
+def cmd_recyclarr_config(env: DiagEnv) -> dict[str, Any]:
+    raw = _read_yaml_file(env.config_dir / "recyclarr/recyclarr.yml", allow_recyclarr_secret=True)
+    if not isinstance(raw, dict):
+        raise DiagError("recyclarr.yml root must be a YAML mapping")
+
+    projected: dict[str, Any] = {}
+    for section in ("radarr", "sonarr"):
+        sec_val = raw.get(section)
+        if sec_val is None:
+            continue
+        if not isinstance(sec_val, dict):
+            raise DiagError(f"recyclarr.yml '{section}' must be a mapping")
+        sec_out: dict[str, Any] = {}
+        for inst_name, cfg in sec_val.items():
+            if not isinstance(cfg, dict):
+                raise DiagError(f"recyclarr.yml '{section}.{inst_name}' must be a mapping")
+            inst_out: dict[str, Any] = {}
+
+            includes = cfg.get("include")
+            if isinstance(includes, list):
+                safe_inc: list[Any] = []
+                for inc in includes:
+                    if isinstance(inc, str):
+                        safe_inc.append(inc)
+                    elif isinstance(inc, dict):
+                        inc_entry = {
+                            k: str(inc[k])
+                            for k in ("template", "config")
+                            if isinstance(inc.get(k), str)
+                        }
+                        if inc_entry:
+                            safe_inc.append(inc_entry)
+                inst_out["include"] = safe_inc
+
+            for bkey in ("delete_old_custom_formats", "replace_existing_custom_formats"):
+                if isinstance(cfg.get(bkey), bool):
+                    inst_out[bkey] = cfg[bkey]
+
+            qdef = cfg.get("quality_definition")
+            if isinstance(qdef, dict):
+                qd_out: dict[str, Any] = {}
+                if isinstance(qdef.get("type"), str):
+                    qd_out["type"] = qdef["type"]
+                if isinstance(qdef.get("preferred_ratio"), (int, float)):
+                    qd_out["preferred_ratio"] = qdef["preferred_ratio"]
+                inst_out["quality_definition"] = qd_out
+
+            qprofiles = cfg.get("quality_profiles")
+            if isinstance(qprofiles, list):
+                qp_out: list[dict[str, Any]] = []
+                for qp in qprofiles:
+                    if not isinstance(qp, dict):
+                        continue
+                    qpe: dict[str, Any] = {}
+                    for skey in ("name", "score_set", "quality_sort"):
+                        if isinstance(qp.get(skey), str):
+                            qpe[skey] = qp[skey]
+                    for ikey in ("min_format_score", "min_upgrade_format_score"):
+                        if isinstance(qp.get(ikey), int) and not isinstance(qp.get(ikey), bool):
+                            qpe[ikey] = qp[ikey]
+                    rum = qp.get("reset_unmatched_scores")
+                    if isinstance(rum, bool):
+                        qpe["reset_unmatched_scores"] = rum
+                    elif isinstance(rum, dict):
+                        rum_out: dict[str, Any] = {}
+                        if isinstance(rum.get("enabled"), bool):
+                            rum_out["enabled"] = rum["enabled"]
+                        if isinstance(rum.get("except"), list):
+                            rum_out["except"] = [str(x) for x in rum["except"] if isinstance(x, str)]
+                        qpe["reset_unmatched_scores"] = rum_out
+                    upg = qp.get("upgrade")
+                    if isinstance(upg, dict):
+                        upg_out: dict[str, Any] = {}
+                        if isinstance(upg.get("allowed"), bool):
+                            upg_out["allowed"] = upg["allowed"]
+                        if isinstance(upg.get("until_quality"), str):
+                            upg_out["until_quality"] = upg["until_quality"]
+                        if isinstance(upg.get("until_score"), int) and not isinstance(upg.get("until_score"), bool):
+                            upg_out["until_score"] = upg["until_score"]
+                        qpe["upgrade"] = upg_out
+                    if isinstance(qp.get("qualities"), list):
+                        qpe["qualities"] = _project_recyclarr_qualities(qp["qualities"])
+                    qp_out.append(qpe)
+                inst_out["quality_profiles"] = qp_out
+
+            cfs = cfg.get("custom_formats")
+            if isinstance(cfs, list):
+                cf_out: list[dict[str, Any]] = []
+                for cf in cfs:
+                    if not isinstance(cf, dict):
+                        continue
+                    cfe: dict[str, Any] = {}
+                    if isinstance(cf.get("trash_ids"), list):
+                        cfe["trash_ids"] = [str(t) for t in cf["trash_ids"] if isinstance(t, str)]
+                    if isinstance(cf.get("assign_scores_to"), list):
+                        assigns: list[dict[str, Any]] = []
+                        for a in cf["assign_scores_to"]:
+                            if isinstance(a, dict):
+                                ae: dict[str, Any] = {}
+                                if isinstance(a.get("name"), str):
+                                    ae["name"] = a["name"]
+                                if isinstance(a.get("score"), int) and not isinstance(a.get("score"), bool):
+                                    ae["score"] = a["score"]
+                                if ae:
+                                    assigns.append(ae)
+                        cfe["assign_scores_to"] = assigns
+                    cf_out.append(cfe)
+                inst_out["custom_formats"] = cf_out
+
+            mnaming = cfg.get("media_naming")
+            if isinstance(mnaming, dict):
+                inst_out["media_naming"] = _project_scalar_mapping(mnaming)
+
+            sec_out[str(inst_name)] = inst_out
+        projected[section] = sec_out
+
+    return projected
+
+
+def _extract_arr_allowed_qualities(items: Any) -> list[Any]:
+    if not isinstance(items, list):
+        return []
+    allowed: list[Any] = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("allowed"):
+            continue
+        if isinstance(item.get("items"), list) and item["items"]:
+            children = [
+                str((sub.get("quality") or {}).get("name"))
+                for sub in item["items"]
+                if isinstance(sub, dict) and isinstance((sub.get("quality") or {}).get("name"), str)
+            ]
+            allowed.append({"group": str(item.get("name") or ""), "items": children})
+        else:
+            qname = (item.get("quality") or {}).get("name") or item.get("name")
+            if isinstance(qname, str):
+                allowed.append(qname)
+    return allowed
+
+
+def _project_media_info(mi: Any) -> dict[str, Any] | None:
+    if not isinstance(mi, dict):
+        return None
+    return {
+        "video_codec": mi.get("videoCodec"),
+        "video_bit_depth": mi.get("videoBitDepth"),
+        "resolution": mi.get("resolution"),
+        "dynamic_range": mi.get("videoDynamicRangeType") or mi.get("videoDynamicRange"),
+        "audio_codec": mi.get("audioCodec"),
+        "audio_channels": mi.get("audioChannels"),
+        "audio_languages": mi.get("audioLanguages"),
+        "subtitles": mi.get("subtitles"),
+    }
+
+
+def _arr_port(app: str) -> int:
+    if app == "radarr":
+        return 7878
+    if app == "sonarr":
+        return 8989
+    raise DiagError(f"Unsupported arr app: {app}")
+
+
+def cmd_arr_config(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any]:
+    port = _arr_port(app)
+    arr_key = _read_arr_api_key(env.config_dir, app)
+    base = f"http://{env.host_ip}:{port}"
+    hdr = {"X-Api-Key": arr_key}
+
+    qps = http_get(f"{base}/api/v3/qualityprofile", hdr)
+    dcs = http_get(f"{base}/api/v3/downloadclient", hdr)
+    idxs = http_get(f"{base}/api/v3/indexer", hdr)
+    health = http_get(f"{base}/api/v3/health", hdr)
+
+    if not all(isinstance(x, list) for x in (qps, dcs, idxs, health)):
+        raise DiagError(f"Unexpected non-list API response from {app}")
+
+    out_qps = []
+    for qp in qps:
+        if not isinstance(qp, dict):
+            continue
+        fmt_scores = []
+        for fi in qp.get("formatItems") or []:
+            if isinstance(fi, dict):
+                score = _as_int(fi.get("score"))
+                if score is not None and score != 0:
+                    fmt_scores.append({"name": fi.get("name"), "score": score})
+        out_qps.append(
+            {
+                "id": qp.get("id"),
+                "name": qp.get("name"),
+                "upgradeAllowed": qp.get("upgradeAllowed"),
+                "cutoff": qp.get("cutoff"),
+                "minFormatScore": qp.get("minFormatScore"),
+                "cutoffFormatScore": qp.get("cutoffFormatScore"),
+                "allowed_qualities": _extract_arr_allowed_qualities(qp.get("items")),
+                "format_scores": fmt_scores,
+            }
+        )
+
+    out_dcs = []
+    for dc in dcs:
+        if not isinstance(dc, dict):
+            continue
+        fields_map: dict[str, Any] = {}
+        for fld in dc.get("fields") or []:
+            if isinstance(fld, dict) and fld.get("name") in {"host", "port", "category", "tvCategory", "movieCategory"}:
+                fields_map[str(fld["name"])] = fld.get("value")
+        out_dcs.append(
+            {
+                "id": dc.get("id"),
+                "name": dc.get("name"),
+                "enable": dc.get("enable"),
+                "protocol": dc.get("protocol"),
+                "implementation": dc.get("implementation"),
+                "priority": dc.get("priority"),
+                "host": fields_map.get("host"),
+                "port": fields_map.get("port"),
+                "category": fields_map.get("movieCategory") or fields_map.get("tvCategory") or fields_map.get("category"),
+            }
+        )
+
+    out_idxs = []
+    for idx in idxs:
+        if not isinstance(idx, dict):
+            continue
+        cats: Any = None
+        for fld in idx.get("fields") or []:
+            if isinstance(fld, dict) and fld.get("name") == "categories":
+                cats = fld.get("value")
+                break
+        out_idxs.append(
+            {
+                "id": idx.get("id"),
+                "name": idx.get("name"),
+                "enableRss": idx.get("enableRss"),
+                "enableAutomaticSearch": idx.get("enableAutomaticSearch"),
+                "enableInteractiveSearch": idx.get("enableInteractiveSearch"),
+                "protocol": idx.get("protocol"),
+                "priority": idx.get("priority"),
+                "categories": cats,
+            }
+        )
+
+    out_health = [
+        {"source": h.get("source"), "type": h.get("type"), "message": h.get("message")}
+        for h in health
+        if isinstance(h, dict)
+    ]
+
+    return {
+        "app": app,
+        "quality_profiles": out_qps,
+        "download_clients": out_dcs,
+        "indexers": out_idxs,
+        "health": out_health,
+    }
+
+
+def _fetch_tags_and_profiles(base: str, hdr: dict[str, str], http_get: HttpGetFn) -> tuple[dict[int, str], dict[int, str]]:
+    tags_raw = http_get(f"{base}/api/v3/tag", hdr)
+    profiles_raw = http_get(f"{base}/api/v3/qualityprofile", hdr)
+    if not isinstance(tags_raw, list) or not isinstance(profiles_raw, list):
+        raise DiagError("Unexpected tag/profile list response")
+    tags = {int(t["id"]): str(t["label"]) for t in tags_raw if isinstance(t, dict) and "id" in t and "label" in t}
+    profiles = {int(p["id"]): str(p["name"]) for p in profiles_raw if isinstance(p, dict) and "id" in p and "name" in p}
+    return tags, profiles
+
+
+def cmd_radarr_library(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
+    arr_key = _read_arr_api_key(env.config_dir, "radarr")
+    base = f"http://{env.host_ip}:7878"
+    hdr = {"X-Api-Key": arr_key}
+    tags, profiles = _fetch_tags_and_profiles(base, hdr, http_get)
+    movies = http_get(f"{base}/api/v3/movie", hdr)
+    if not isinstance(movies, list):
+        raise DiagError("Unexpected non-list response from radarr /api/v3/movie")
+
+    sorted_movies = sorted(
+        (m for m in movies if isinstance(m, dict)),
+        key=lambda m: (str(m.get("title") or "").lower(), _as_int(m.get("id")) or 0),
+    )
+    limit = 200
+    projected = []
+    for m in sorted_movies[:limit]:
+        mfile = m.get("movieFile") if isinstance(m.get("movieFile"), dict) else {}
+        qname = ((mfile.get("quality") or {}).get("quality") or {}).get("name")
+        qpid = _as_int(m.get("qualityProfileId"))
+        projected.append(
+            {
+                "id": m.get("id"),
+                "title": m.get("title"),
+                "year": m.get("year"),
+                "qualityProfileId": qpid,
+                "qualityProfileName": profiles.get(qpid) if qpid is not None else None,
+                "monitored": m.get("monitored"),
+                "hasFile": m.get("hasFile"),
+                "tags": [tags.get(int(t), str(t)) for t in (m.get("tags") or []) if _as_int(t) is not None],
+                "size_gb": _bytes_to_gb(mfile.get("size") or m.get("sizeOnDisk")),
+                "quality": qname,
+                "media_info": _project_media_info(mfile.get("mediaInfo")),
+            }
+        )
+    return {
+        "total_count": len(sorted_movies),
+        "returned_count": len(projected),
+        "truncated": len(sorted_movies) > limit,
+        "movies": projected,
+    }
+
+
+def cmd_sonarr_library(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
+    arr_key = _read_arr_api_key(env.config_dir, "sonarr")
+    base = f"http://{env.host_ip}:8989"
+    hdr = {"X-Api-Key": arr_key}
+    tags, profiles = _fetch_tags_and_profiles(base, hdr, http_get)
+    series_list = http_get(f"{base}/api/v3/series", hdr)
+    if not isinstance(series_list, list):
+        raise DiagError("Unexpected non-list response from sonarr /api/v3/series")
+
+    sorted_series = sorted(
+        (s for s in series_list if isinstance(s, dict)),
+        key=lambda s: (str(s.get("title") or "").lower(), _as_int(s.get("id")) or 0),
+    )
+    limit = 200
+    projected = []
+    for s in sorted_series[:limit]:
+        stats = s.get("statistics") if isinstance(s.get("statistics"), dict) else {}
+        qpid = _as_int(s.get("qualityProfileId"))
+        projected.append(
+            {
+                "id": s.get("id"),
+                "title": s.get("title"),
+                "year": s.get("year"),
+                "status": s.get("status"),
+                "qualityProfileId": qpid,
+                "qualityProfileName": profiles.get(qpid) if qpid is not None else None,
+                "monitored": s.get("monitored"),
+                "tags": [tags.get(int(t), str(t)) for t in (s.get("tags") or []) if _as_int(t) is not None],
+                "season_count": stats.get("seasonCount"),
+                "episode_file_count": stats.get("episodeFileCount"),
+                "total_episode_count": stats.get("totalEpisodeCount"),
+                "size_gb": _bytes_to_gb(stats.get("sizeOnDisk")),
+            }
+        )
+    return {
+        "total_count": len(sorted_series),
+        "returned_count": len(projected),
+        "truncated": len(sorted_series) > limit,
+        "series": projected,
+    }
+
+
+def cmd_sonarr_episodes(
+    env: DiagEnv,
+    series_id: int,
+    season: int | None,
+    http_get: HttpGetFn,
+) -> dict[str, Any]:
+    if series_id < 1:
+        raise DiagError("series_id must be >= 1")
+    if season is not None and season < 0:
+        raise DiagError("season must be >= 0")
+
+    arr_key = _read_arr_api_key(env.config_dir, "sonarr")
+    base = f"http://{env.host_ip}:8989"
+    hdr = {"X-Api-Key": arr_key}
+    series = http_get(f"{base}/api/v3/series/{series_id}", hdr)
+    files = http_get(f"{base}/api/v3/episodefile?seriesId={series_id}", hdr)
+    if not isinstance(series, dict) or not isinstance(files, list):
+        raise DiagError("Unexpected response from sonarr series/episodefile")
+
+    filtered = [
+        f
+        for f in files
+        if isinstance(f, dict) and (season is None or _as_int(f.get("seasonNumber")) == season)
+    ]
+    filtered.sort(
+        key=lambda f: (
+            _as_int(f.get("seasonNumber")) or 0,
+            str(f.get("relativePath") or ""),
+            _as_int(f.get("id")) or 0,
+        )
+    )
+    limit = 100
+    projected = []
+    for f in filtered[:limit]:
+        qname = ((f.get("quality") or {}).get("quality") or {}).get("name")
+        projected.append(
+            {
+                "id": f.get("id"),
+                "season_number": f.get("seasonNumber"),
+                "relative_path": f.get("relativePath"),
+                "quality": qname,
+                "size_gb": _bytes_to_gb(f.get("size")),
+                "date_added": f.get("dateAdded"),
+                "media_info": _project_media_info(f.get("mediaInfo")),
+            }
+        )
+    return {
+        "series_id": series.get("id"),
+        "series_title": series.get("title"),
+        "qualityProfileId": series.get("qualityProfileId"),
+        "season_filter": season,
+        "total_count": len(filtered),
+        "returned_count": len(projected),
+        "truncated": len(filtered) > limit,
+        "episode_files": projected,
+    }
+
+
+def cmd_arr_queue(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any]:
+    port = _arr_port(app)
+    arr_key = _read_arr_api_key(env.config_dir, app)
+    extra = "includeUnknownMovieItems=true" if app == "radarr" else "includeUnknownSeriesItems=true"
+    url = f"http://{env.host_ip}:{port}/api/v3/queue?page=1&pageSize=50&{extra}"
+    data = http_get(url, {"X-Api-Key": arr_key})
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        raise DiagError(f"Unexpected queue response from {app}")
+
+    records = []
+    for rec in data["records"][:50]:
+        if not isinstance(rec, dict):
+            continue
+        msgs: list[str] = []
+        for sm in rec.get("statusMessages") or []:
+            if isinstance(sm, dict):
+                if isinstance(sm.get("title"), str) and sm["title"].strip():
+                    msgs.append(sm["title"].strip())
+                for m in sm.get("messages") or []:
+                    if isinstance(m, str) and m.strip():
+                        msgs.append(m.strip())
+        records.append(
+            {
+                "id": rec.get("id"),
+                "title": rec.get("title"),
+                "status": rec.get("status"),
+                "trackedDownloadStatus": rec.get("trackedDownloadStatus"),
+                "trackedDownloadState": rec.get("trackedDownloadState"),
+                "protocol": rec.get("protocol"),
+                "size_gb": _bytes_to_gb(rec.get("size")),
+                "sizeleft_gb": _bytes_to_gb(rec.get("sizeleft")),
+                "timeleft": rec.get("timeleft"),
+                "status_messages": msgs[:10],
+            }
+        )
+    return {
+        "app": app,
+        "totalRecords": data.get("totalRecords", len(records)),
+        "returned_count": len(records),
+        "records": records,
+    }
+
+
+def _project_bazarr_general(general: Any) -> dict[str, Any]:
+    if not isinstance(general, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in BAZARR_ALLOWED_GENERAL_KEYS:
+        if key not in general:
+            continue
+        val = general[key]
+        if key == "enabled_providers":
+            if isinstance(val, list):
+                out[key] = [str(p) for p in val if isinstance(p, str)]
+        elif isinstance(val, (bool, int, float, str)) or val is None:
+            out[key] = val
+    return out
+
+
+def _project_bazarr_profiles(raw_profiles: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_profiles, dict) and isinstance(raw_profiles.get("data"), list):
+        raw_profiles = raw_profiles["data"]
+    if not isinstance(raw_profiles, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for prof in raw_profiles:
+        if not isinstance(prof, dict):
+            continue
+        items = prof.get("items")
+        if isinstance(items, str):
+            try:
+                items = json.loads(items)
+            except json.JSONDecodeError:
+                pass
+        must_contain = prof.get("mustContain")
+        if isinstance(must_contain, str):
+            try:
+                must_contain = json.loads(must_contain)
+            except json.JSONDecodeError:
+                pass
+        must_not = prof.get("mustNotContain")
+        if isinstance(must_not, str):
+            try:
+                must_not = json.loads(must_not)
+            except json.JSONDecodeError:
+                pass
+        out.append(
+            {
+                "profileId": prof.get("profileId"),
+                "name": prof.get("name"),
+                "cutoff": prof.get("cutoff"),
+                "items": items,
+                "mustContain": must_contain,
+                "mustNotContain": must_not,
+            }
+        )
+    return out
+
+
+def cmd_bazarr_config(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
+    cfg_raw = _read_yaml_file(env.config_dir / "bazarr/config/config.yaml", allow_recyclarr_secret=False)
+    if not isinstance(cfg_raw, dict):
+        raise DiagError("Bazarr config.yaml root must be a YAML mapping")
+
+    apikey = str((cfg_raw.get("auth") or {}).get("apikey") or "").strip()
+    if apikey:
+        try:
+            base = f"http://{env.host_ip}:6767"
+            hdr = {"X-API-KEY": apikey}
+            settings = http_get(f"{base}/api/system/settings", hdr)
+            profiles = http_get(f"{base}/api/system/languages/profiles", hdr)
+            status_raw = http_get(f"{base}/api/system/status", hdr)
+            providers_raw = http_get(f"{base}/api/providers", hdr)
+            movies_wanted = http_get(f"{base}/api/movies/wanted?length=1", hdr)
+            episodes_wanted = http_get(f"{base}/api/episodes/wanted?length=1", hdr)
+
+            status_data = status_raw.get("data", status_raw) if isinstance(status_raw, dict) else {}
+            prov_list = providers_raw.get("data", providers_raw) if isinstance(providers_raw, dict) else providers_raw
+            providers = [
+                {"name": p.get("name"), "status": p.get("status"), "retry": p.get("retry")}
+                for p in (prov_list if isinstance(prov_list, list) else [])
+                if isinstance(p, dict)
+            ]
+            return {
+                "source": "rest_api",
+                "general": _project_bazarr_general(settings.get("general") if isinstance(settings, dict) else {}),
+                "language_profiles": _project_bazarr_profiles(profiles),
+                "status": {
+                    "bazarr_version": status_data.get("bazarr_version"),
+                    "sonarr_version": status_data.get("sonarr_version"),
+                    "radarr_version": status_data.get("radarr_version"),
+                },
+                "providers": providers,
+                "wanted_counts": {
+                    "movies": movies_wanted.get("total") if isinstance(movies_wanted, dict) else None,
+                    "episodes": episodes_wanted.get("total") if isinstance(episodes_wanted, dict) else None,
+                },
+            }
+        except DiagError:
+            pass
+
+    general = _project_bazarr_general(cfg_raw.get("general"))
+    db_path = env.config_dir / "bazarr/db/bazarr.db"
+    profiles_out: list[dict[str, Any]] = []
+    wanted_movies: int | None = None
+    wanted_episodes: int | None = None
+    if db_path.is_file():
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT profileId, name, items, cutoff, mustContain, mustNotContain FROM table_languages_profiles"
+            ).fetchall()
+            profiles_out = _project_bazarr_profiles([dict(r) for r in rows])
+            for table_name, target in (("table_movies_wanted", "m"), ("table_episodes_wanted", "e")):
+                try:
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+                    if target == "m":
+                        wanted_movies = int(cnt)
+                    else:
+                        wanted_episodes = int(cnt)
+                except sqlite3.Error:
+                    pass
+        except sqlite3.Error as exc:
+            raise DiagError(f"Bazarr SQLite fallback failed: {exc}") from exc
+        finally:
+            if conn is not None:
+                conn.close()
+
+    return {
+        "source": "config_and_sqlite_fallback",
+        "general": general,
+        "language_profiles": profiles_out,
+        "wanted_counts": {
+            "movies": wanted_movies,
+            "episodes": wanted_episodes,
+        },
+    }
+
+
+def cmd_seerr_config(env: DiagEnv) -> dict[str, Any]:
+    raw = _read_json_file(env.config_dir / "seerr/settings.json")
+    if not isinstance(raw, dict):
+        raise DiagError("Seerr settings.json root must be a JSON object")
+
+    out: dict[str, Any] = {}
+    for sec in ("radarr", "sonarr"):
+        entries = raw.get(sec)
+        if not isinstance(entries, list):
+            out[sec] = []
+            continue
+        sec_out = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sec_out.append({k: entry[k] for k in SEERR_ALLOWED_SERVER_KEYS if k in entry})
+        out[sec] = sec_out
+    return out
+
+
+def cmd_jellyfin_encoding(env: DiagEnv) -> dict[str, Any]:
+    xml_path = env.config_dir / "jellyfin/config/encoding.xml"
+    if not xml_path.is_file():
+        raise DiagError(f"Jellyfin encoding.xml not found: {xml_path}")
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise DiagError(f"Failed parsing Jellyfin encoding.xml: {exc}") from exc
+
+    out: dict[str, Any] = {}
+    for tag in JELLYFIN_ALLOWED_SCALAR_TAGS:
+        node = root.find(tag)
+        if node is not None:
+            txt = (node.text or "").strip()
+            bval = _as_bool(txt)
+            if bval is not None:
+                out[tag] = bval
+            else:
+                ival = _as_int(txt)
+                out[tag] = ival if ival is not None else txt
+
+    codecs_node = root.find("HardwareDecodingCodecs")
+    if codecs_node is not None:
+        out["HardwareDecodingCodecs"] = [
+            (c.text or "").strip()
+            for c in codecs_node.findall("string")
+            if (c.text or "").strip()
+        ]
+    return out
+
+
+def _read_bounded_log(path: Path, head_bytes: int = 262144, tail_bytes: int = 65536) -> str:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        if size <= head_bytes + tail_bytes:
+            return fh.read().decode("utf-8", errors="replace")
+        head = fh.read(head_bytes)
+        fh.seek(max(head_bytes, size - tail_bytes))
+        tail = fh.read(tail_bytes)
+    return head.decode("utf-8", errors="replace") + "\n...\n" + tail.decode("utf-8", errors="replace")
+
+
+def _extract_safe_query_params(text: str) -> dict[str, str]:
+    extracted: dict[str, str] = {}
+    for m in URL_WITH_QUERY_RE.finditer(text):
+        parsed = urllib.parse.urlparse(m.group(0))
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        for qkey, out_key in (
+            ("TranscodeReasons", "transcode_reasons"),
+            ("VideoCodec", "video_codec_target"),
+            ("AudioCodec", "audio_codec_target"),
+            ("SubtitleMethod", "subtitle_method"),
+        ):
+            if qkey in qs and qs[qkey]:
+                extracted[out_key] = qs[qkey][0]
+    for param, out_key in (
+        ("TranscodeReasons", "transcode_reasons"),
+        ("VideoCodec", "video_codec_target"),
+        ("AudioCodec", "audio_codec_target"),
+        ("SubtitleMethod", "subtitle_method"),
+    ):
+        if out_key not in extracted:
+            pm = re.search(rf"\b{param}=([^\s&\"']+)", text)
+            if pm:
+                extracted[out_key] = urllib.parse.unquote(pm.group(1))
+    return extracted
+
+
+def cmd_jellyfin_transcodes(env: DiagEnv, count: int) -> dict[str, Any]:
+    if not (1 <= count <= 10):
+        raise DiagError("count must be 1-10")
+    log_dir = env.config_dir / "jellyfin/log"
+    if not log_dir.is_dir():
+        raise DiagError(f"Jellyfin log dir not found: {log_dir}")
+    log_dir_real = log_dir.resolve()
+
+    candidates: list[tuple[float, Path]] = []
+    for p in log_dir.glob("FFmpeg.Transcode-*.log"):
+        try:
+            rp = p.resolve()
+            if not rp.is_relative_to(log_dir_real) or not rp.is_file():
+                continue
+            candidates.append((rp.stat().st_mtime, rp))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    summaries = []
+    for mtime, fpath in candidates[:count]:
+        try:
+            content = _read_bounded_log(fpath)
+            stat = fpath.stat()
+        except OSError as exc:
+            raise DiagError(f"Could not read transcode log {fpath.name}: {exc}") from exc
+
+        qparams = _extract_safe_query_params(content)
+        input_streams: list[str] = []
+        output_streams: list[str] = []
+        hwflags: set[str] = set()
+        last_progress: str | None = None
+        errors: list[str] = []
+        in_output_section = False
+
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("Output #0"):
+                in_output_section = True
+            if line.startswith("Stream #0:") and "->" in line:
+                if len(output_streams) < 10:
+                    output_streams.append(line)
+            elif line.startswith("Stream #0:"):
+                if in_output_section:
+                    if len(output_streams) < 10:
+                        output_streams.append(line)
+                elif len(input_streams) < 15:
+                    input_streams.append(line)
+            for flag in TRANSCODE_ALLOWED_FLAGS:
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(flag)}(?![A-Za-z0-9_])", line):
+                    hwflags.add(flag)
+            if line.startswith("frame=") and "fps=" in line and "speed=" in line:
+                last_progress = line
+            if any(tok in line.lower() for tok in ("error", "failed", "unable to", "invalid data", "conversion failed")):
+                if "http://" not in line.lower() and "https://" not in line.lower():
+                    if len(errors) < 5:
+                        errors.append(line[:240])
+                else:
+                    cleaned = URL_WITH_QUERY_RE.sub("[URL_REDACTED]", line)[:240]
+                    if len(errors) < 5:
+                        errors.append(cleaned)
+
+        summaries.append(
+            {
+                "filename": fpath.name,
+                "mtime": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                "size_kb": round(stat.st_size / 1024.0, 1),
+                "transcode_reasons": qparams.get("transcode_reasons"),
+                "video_codec_target": qparams.get("video_codec_target"),
+                "audio_codec_target": qparams.get("audio_codec_target"),
+                "subtitle_method": qparams.get("subtitle_method"),
+                "input_streams": input_streams,
+                "output_streams": output_streams,
+                "hwaccel_flags": sorted(hwflags),
+                "last_progress": last_progress,
+                "errors": errors,
+            }
+        )
+
+    return {"count_requested": count, "count_returned": len(summaries), "transcodes": summaries}
+
+
+def decode_media_arg(raw: str) -> str:
+    """Decode optional b64: path argument and enforce safe relative path rules."""
+    if not raw:
+        return ""
+    if raw.startswith("b64:"):
+        b64_part = raw[4:]
+        if not B64_PART_RE.fullmatch(b64_part):
+            raise DiagError("Invalid base64 media path token")
+        padded = b64_part + ("=" * ((4 - len(b64_part) % 4) % 4))
+        try:
+            rel = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="strict")
+        except (binascii.Error, UnicodeDecodeError) as exc:
+            raise DiagError(f"Could not decode base64 media path: {exc}") from exc
+    else:
+        if not PLAIN_MEDIA_REL_RE.fullmatch(raw):
+            raise DiagError("Disallowed characters in media path")
+        rel = raw
+
+    if not rel:
+        return ""
+    if "\x00" in rel or any(ord(ch) < 32 for ch in rel):
+        raise DiagError("Control characters not allowed in media path")
+    if "\\" in rel or rel.startswith("/"):
+        raise DiagError("Absolute or backslash paths not allowed")
+    parts = PurePosixPath(rel).parts
+    if ".." in parts:
+        raise DiagError("Path traversal ('..') not allowed")
+    return rel
+
+
+def _resolve_media_target(env: DiagEnv, rel: str) -> tuple[Path, Path]:
+    if not env.media_root.exists():
+        raise DiagError(f"Media root missing: {env.media_root}")
+    root_real = env.media_root.resolve()
+    target = (root_real / rel).resolve() if rel else root_real
+    if not target.is_relative_to(root_real):
+        raise DiagError("Media path escapes media root")
+    return root_real, target
+
+
+def cmd_media_list(env: DiagEnv, raw_subdir: str | None) -> dict[str, Any]:
+    rel = decode_media_arg(raw_subdir or "")
+    root_real, target = _resolve_media_target(env, rel)
+    if not target.is_dir():
+        raise DiagError("Media subdir not found or not a directory")
+
+    entries_raw: list[dict[str, Any]] = []
+    try:
+        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError as exc:
+        raise DiagError(f"Could not list directory: {exc}") from exc
+
+    for child in children:
+        try:
+            resolved = child.resolve()
+            if not resolved.is_relative_to(root_real):
+                continue
+            rel_child = resolved.relative_to(root_real).as_posix()
+            if resolved.is_dir():
+                entries_raw.append({"name": child.name, "type": "dir", "size_mb": None, "relpath": rel_child})
+            elif resolved.is_file():
+                entries_raw.append(
+                    {
+                        "name": child.name,
+                        "type": "file",
+                        "size_mb": _bytes_to_mb(resolved.stat().st_size),
+                        "relpath": rel_child,
+                    }
+                )
+        except OSError:
+            continue
+
+    limit = 200
+    return {
+        "subdir": "" if target == root_real else target.relative_to(root_real).as_posix(),
+        "total_count": len(entries_raw),
+        "returned_count": min(len(entries_raw), limit),
+        "truncated": len(entries_raw) > limit,
+        "entries": entries_raw[:limit],
+    }
+
+
+def cmd_media_probe(env: DiagEnv, raw_relpath: str, run_cmd: SubprocessFn) -> dict[str, Any]:
+    rel = decode_media_arg(raw_relpath)
+    if not rel:
+        raise DiagError("media-probe requires a relative file path")
+    root_real, target = _resolve_media_target(env, rel)
+    if not target.is_file():
+        raise DiagError("Media file not found")
+
+    rel_to_root = target.relative_to(root_real)
+    container_path = f"{env.jellyfin_media_mount.rstrip('/')}/{rel_to_root.as_posix()}"
+    argv = [
+        env.docker_bin,
+        "exec",
+        "jellyfin",
+        "/usr/lib/jellyfin-ffmpeg/ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "--",
+        container_path,
+    ]
+    res = run_cmd(argv)
+    if res.returncode != 0:
+        raise DiagError(f"ffprobe failed (exit {res.returncode})")
+    try:
+        probe = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise DiagError(f"Invalid ffprobe JSON: {exc}") from exc
+    if not isinstance(probe, dict):
+        raise DiagError("Unexpected ffprobe JSON structure")
+
+    fmt_raw = probe.get("format") if isinstance(probe.get("format"), dict) else {}
+    dur = _as_float(fmt_raw.get("duration"))
+    bps = _as_float(fmt_raw.get("bit_rate"))
+    fmt_out = {
+        "format_name": fmt_raw.get("format_name"),
+        "duration_s": round(dur, 1) if dur is not None else None,
+        "size_mb": _bytes_to_mb(fmt_raw.get("size")),
+        "bit_rate_kbps": round(bps / 1000.0, 1) if bps is not None else None,
+    }
+
+    streams_out = []
+    for st in probe.get("streams") or []:
+        if not isinstance(st, dict):
+            continue
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
+        st_bps = _as_float(st.get("bit_rate"))
+        streams_out.append(
+            {
+                "index": st.get("index"),
+                "codec_type": st.get("codec_type"),
+                "codec_name": st.get("codec_name"),
+                "profile": st.get("profile"),
+                "width": st.get("width"),
+                "height": st.get("height"),
+                "pix_fmt": st.get("pix_fmt"),
+                "bit_depth": _as_int(st.get("bits_per_raw_sample")),
+                "bit_rate_kbps": round(st_bps / 1000.0, 1) if st_bps is not None else None,
+                "channels": st.get("channels"),
+                "channel_layout": st.get("channel_layout"),
+                "language": tags.get("language"),
+                "title": tags.get("title"),
+                "default": bool(disp.get("default", 0)),
+                "forced": bool(disp.get("forced", 0)),
+            }
+        )
+
+    sidecars: list[str] = []
+    try:
+        for sibling in sorted(target.parent.iterdir(), key=lambda p: p.name.lower()):
+            if sibling.is_file() and sibling.suffix.lower() in SIDECAR_SUBTITLE_EXTS:
+                sidecars.append(sibling.name)
+                if len(sidecars) >= 50:
+                    break
+    except OSError:
+        pass
+
+    return {
+        "relpath": rel_to_root.as_posix(),
+        "container_path": container_path,
+        "format": fmt_out,
+        "streams": streams_out,
+        "sidecar_subtitles": sidecars,
+    }
+
+
+def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
+    arr_key = _read_arr_api_key(env.config_dir, "prowlarr")
+    base = f"http://{env.host_ip}:9696"
+    hdr = {"X-Api-Key": arr_key}
+    idxs = http_get(f"{base}/api/v1/indexer", hdr)
+    statuses = http_get(f"{base}/api/v1/indexerstatus", hdr)
+    if not isinstance(idxs, list) or not isinstance(statuses, list):
+        raise DiagError("Unexpected response from prowlarr indexer API")
+
+    status_by_id: dict[int, dict[str, Any]] = {}
+    for st in statuses:
+        if isinstance(st, dict) and _as_int(st.get("indexerId")) is not None:
+            status_by_id[int(st["indexerId"])] = {
+                "disabled_till": st.get("disabledTill"),
+                "most_recent_failure": st.get("mostRecentFailure"),
+            }
+
+    out = []
+    for idx in idxs:
+        if not isinstance(idx, dict):
+            continue
+        iid = _as_int(idx.get("id"))
+        cats = ((idx.get("capabilities") or {}).get("categories") or []) if isinstance(idx.get("capabilities"), dict) else []
+        out.append(
+            {
+                "id": iid,
+                "name": idx.get("name"),
+                "enable": idx.get("enable"),
+                "protocol": idx.get("protocol"),
+                "privacy": idx.get("privacy"),
+                "priority": idx.get("priority"),
+                "appProfileId": idx.get("appProfileId"),
+                "tags": idx.get("tags"),
+                "capabilities_categories_count": len(cats) if isinstance(cats, list) else 0,
+                "status": status_by_id.get(iid) if iid is not None else None,
+            }
+        )
+    return {"total_count": len(out), "indexers": out}
+
+
+def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, Any]:
+    base = f"http://{env.host_ip}:8080"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    body = urllib.parse.urlencode({"username": user, "password": password}).encode("utf-8")
+    login_req = urllib.request.Request(
+        f"{base}/api/v2/auth/login",
+        data=body,
+        headers={
+            "Referer": base,
+            "Origin": base,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(login_req, timeout=env.timeout_s) as resp:
+            status = resp.status
+            resp_text = resp.read().decode("utf-8", errors="replace").strip()
+    except urllib.error.HTTPError as exc:
+        raise DiagError(f"qBittorrent login HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise DiagError(f"qBittorrent login error: {exc.reason}") from exc
+
+    if status not in (200, 204):
+        raise DiagError(f"qBittorrent login unexpected status {status}")
+    if status == 200 and resp_text == "Fails.":
+        raise DiagError("qBittorrent login failed")
+    if not any(cookie.name in ("SID", "QBT_SID") for cookie in jar):
+        raise DiagError("qBittorrent login succeeded without session cookie")
+
+    def get_json(path: str) -> Any:
+        req = urllib.request.Request(
+            f"{base}{path}",
+            headers={"Referer": base, "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with opener.open(req, timeout=env.timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise DiagError(f"qBittorrent HTTP {exc.code} on GET {path}") from exc
+        except urllib.error.URLError as exc:
+            raise DiagError(f"qBittorrent error on GET {path}: {exc.reason}") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise DiagError(f"qBittorrent invalid JSON on {path}: {exc}") from exc
+
+    return {
+        "preferences": get_json("/api/v2/app/preferences"),
+        "torrents": get_json("/api/v2/torrents/info"),
+    }
+
+
+QbitFetchFn = Callable[[DiagEnv, str, str], dict[str, Any]]
+
+
+def cmd_vpn_status(
+    env: DiagEnv,
+    run_cmd: SubprocessFn,
+    qbit_fetch: QbitFetchFn = _default_qbit_session,
+) -> dict[str, Any]:
+    fwd_port: str | None = None
+    try:
+        proc = run_cmd([env.docker_bin, "exec", "gluetun", "cat", "/tmp/gluetun/forwarded_port"])
+        if proc.returncode == 0:
+            digits = re.sub(r"[^0-9]", "", proc.stdout)
+            fwd_port = digits or None
+    except DiagError:
+        fwd_port = None
+
+    qbit_conf_if: dict[str, str] = {}
+    qbit_conf = env.config_dir / "qbittorrent/qBittorrent/qBittorrent.conf"
+    if qbit_conf.is_file():
+        try:
+            for line in qbit_conf.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("session\\interface") and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    qbit_conf_if[k.strip()] = v.strip()
+        except OSError:
+            pass
+
+    main_vars = _parse_env_file(env.main_env)
+    qbit_user = main_vars.get("QBIT_USER", "").strip()
+    qbit_pass = main_vars.get("QBIT_PASS", "").strip()
+    if not qbit_user or not qbit_pass:
+        raise DiagError("Missing QBIT_USER or QBIT_PASS in main .env")
+
+    qbit_data = qbit_fetch(env, qbit_user, qbit_pass)
+    prefs_raw = qbit_data.get("preferences")
+    torrents_raw = qbit_data.get("torrents")
+    if not isinstance(prefs_raw, dict) or not isinstance(torrents_raw, list):
+        raise DiagError("Unexpected qBittorrent API structure")
+
+    prefs_out = {k: prefs_raw[k] for k in QBIT_ALLOWED_PREF_KEYS if k in prefs_raw}
+
+    by_state: dict[str, int] = {}
+    by_category: dict[str, int] = {}
+    sorted_torrents = sorted(
+        (t for t in torrents_raw if isinstance(t, dict)),
+        key=lambda t: (_as_int(t.get("added_on")) or 0, str(t.get("name") or "")),
+        reverse=True,
+    )
+    torrents_out = []
+    for t in sorted_torrents:
+        state = str(t.get("state") or "unknown")
+        cat = str(t.get("category") or "(none)")
+        by_state[state] = by_state.get(state, 0) + 1
+        by_category[cat] = by_category.get(cat, 0) + 1
+        if len(torrents_out) < 50:
+            seed_s = _as_float(t.get("seeding_time")) or 0.0
+            dl_bps = _as_float(t.get("dlspeed")) or 0.0
+            up_bps = _as_float(t.get("upspeed")) or 0.0
+            prog = _as_float(t.get("progress"))
+            ratio = _as_float(t.get("ratio"))
+            torrents_out.append(
+                {
+                    "name": t.get("name"),
+                    "state": state,
+                    "category": t.get("category") or "",
+                    "progress": round(prog, 4) if prog is not None else None,
+                    "size_gb": _bytes_to_gb(t.get("size")),
+                    "ratio": round(ratio, 3) if ratio is not None else None,
+                    "seeding_time_h": round(seed_s / 3600.0, 1),
+                    "dlspeed_kbps": round(dl_bps / 1024.0, 1),
+                    "upspeed_kbps": round(up_bps / 1024.0, 1),
+                    "save_path": t.get("save_path"),
+                }
+            )
+
+    return {
+        "gluetun_forwarded_port": _as_int(fwd_port) if fwd_port else None,
+        "qbit_conf_interface": qbit_conf_if,
+        "qbittorrent_preferences": prefs_out,
+        "torrents_summary": {
+            "total_count": len(sorted_torrents),
+            "returned_count": len(torrents_out),
+            "truncated": len(sorted_torrents) > 50,
+            "by_state": by_state,
+            "by_category": by_category,
+            "torrents": torrents_out,
+        },
+    }
+
+
+def cmd_container_meta(env: DiagEnv, name: str, run_cmd: SubprocessFn) -> dict[str, Any]:
+    if not APP_NAME_RE.fullmatch(name):
+        raise DiagError(f"Bad container name: {name}")
+    res = run_cmd([env.docker_bin, "inspect", name])
+    if res.returncode != 0:
+        raise DiagError(f"docker inspect failed for {name}")
+    try:
+        parsed = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise DiagError(f"Invalid docker inspect JSON: {exc}") from exc
+    if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
+        raise DiagError(f"Container not found: {name}")
+
+    c = parsed[0]
+    state = c.get("State") if isinstance(c.get("State"), dict) else {}
+    health = state.get("Health") if isinstance(state.get("Health"), dict) else {}
+    hc = c.get("HostConfig") if isinstance(c.get("HostConfig"), dict) else {}
+    cfg = c.get("Config") if isinstance(c.get("Config"), dict) else {}
+    net_settings = c.get("NetworkSettings") if isinstance(c.get("NetworkSettings"), dict) else {}
+    networks = net_settings.get("Networks") if isinstance(net_settings.get("Networks"), dict) else {}
+
+    mem_bytes = _as_int(hc.get("Memory")) or 0
+    mounts_out = [
+        {
+            "source": m.get("Source"),
+            "destination": m.get("Destination"),
+            "rw": m.get("RW"),
+            "type": m.get("Type"),
+        }
+        for m in (c.get("Mounts") or [])
+        if isinstance(m, dict)
+    ]
+    dev_reqs = hc.get("DeviceRequests")
+    sysctls = hc.get("Sysctls") if isinstance(hc.get("Sysctls"), dict) else {}
+
+    return {
+        "name": str(c.get("Name") or "").lstrip("/"),
+        "image": cfg.get("Image"),
+        "state": {
+            "status": state.get("Status"),
+            "running": state.get("Running"),
+            "oom_killed": state.get("OOMKilled"),
+            "exit_code": state.get("ExitCode"),
+            "started_at": state.get("StartedAt"),
+            "health_status": health.get("Status"),
+        },
+        "restart_count": c.get("RestartCount"),
+        "memory_limit_mb": round(mem_bytes / (1024 * 1024), 1) if mem_bytes > 0 else None,
+        "network_mode": hc.get("NetworkMode"),
+        "networks": sorted(str(k) for k in networks.keys()),
+        "mounts": mounts_out,
+        "device_requests_count": len(dev_reqs) if isinstance(dev_reqs, list) else 0,
+        "sysctls": {str(k): str(v) for k, v in sysctls.items()},
+    }
+
+
+def dispatch(
+    argv: list[str],
+    *,
+    env: DiagEnv | None = None,
+    http_get: HttpGetFn | None = None,
+    run_cmd: SubprocessFn | None = None,
+    qbit_fetch: QbitFetchFn = _default_qbit_session,
+) -> str:
+    """Execute one diagnostic command and return finalized JSON (or raise DiagError)."""
+    cfg = env or DiagEnv()
+    get_fn = http_get or (lambda u, h: _default_http_json(u, h, timeout_s=cfg.timeout_s))
+    cmd_fn = run_cmd or (lambda a: _default_run_cmd(a, timeout_s=20.0))
+
+    parser = argparse.ArgumentParser(prog="homelab-agent-diag", add_help=True)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("recyclarr-config")
+    p_ac = sub.add_parser("arr-config")
+    p_ac.add_argument("app", choices=("radarr", "sonarr"))
+    sub.add_parser("radarr-library")
+    sub.add_parser("sonarr-library")
+    p_se = sub.add_parser("sonarr-episodes")
+    p_se.add_argument("series_id", type=int)
+    p_se.add_argument("season", type=int, nargs="?", default=None)
+    p_aq = sub.add_parser("arr-queue")
+    p_aq.add_argument("app", choices=("radarr", "sonarr"))
+    sub.add_parser("bazarr-config")
+    sub.add_parser("seerr-config")
+    sub.add_parser("jellyfin-encoding")
+    p_jt = sub.add_parser("jellyfin-transcodes")
+    p_jt.add_argument("count", type=int, nargs="?", default=5)
+    p_ml = sub.add_parser("media-list")
+    p_ml.add_argument("subdir", nargs="?", default="")
+    p_mp = sub.add_parser("media-probe")
+    p_mp.add_argument("relpath")
+    sub.add_parser("prowlarr-indexers")
+    sub.add_parser("vpn-status")
+    p_cm = sub.add_parser("container-meta")
+    p_cm.add_argument("container")
+
+    try:
+        ns = parser.parse_args(argv)
+    except SystemExit as exc:
+        raise DiagError("Invalid diagnostic arguments") from exc
+
+    list_key: str | None = None
+    skip_hex_keys: frozenset[str] = frozenset()
+    if ns.cmd == "recyclarr-config":
+        payload = cmd_recyclarr_config(cfg)
+        skip_hex_keys = frozenset({"trash_ids"})
+    elif ns.cmd == "arr-config":
+        payload = cmd_arr_config(cfg, ns.app, get_fn)
+    elif ns.cmd == "radarr-library":
+        payload = cmd_radarr_library(cfg, get_fn)
+        list_key = "movies"
+    elif ns.cmd == "sonarr-library":
+        payload = cmd_sonarr_library(cfg, get_fn)
+        list_key = "series"
+    elif ns.cmd == "sonarr-episodes":
+        payload = cmd_sonarr_episodes(cfg, ns.series_id, ns.season, get_fn)
+        list_key = "episode_files"
+    elif ns.cmd == "arr-queue":
+        payload = cmd_arr_queue(cfg, ns.app, get_fn)
+        list_key = "records"
+    elif ns.cmd == "bazarr-config":
+        payload = cmd_bazarr_config(cfg, get_fn)
+    elif ns.cmd == "seerr-config":
+        payload = cmd_seerr_config(cfg)
+    elif ns.cmd == "jellyfin-encoding":
+        payload = cmd_jellyfin_encoding(cfg)
+    elif ns.cmd == "jellyfin-transcodes":
+        payload = cmd_jellyfin_transcodes(cfg, ns.count)
+    elif ns.cmd == "media-list":
+        payload = cmd_media_list(cfg, ns.subdir)
+        list_key = "entries"
+    elif ns.cmd == "media-probe":
+        payload = cmd_media_probe(cfg, ns.relpath, cmd_fn)
+    elif ns.cmd == "prowlarr-indexers":
+        payload = cmd_prowlarr_indexers(cfg, get_fn)
+    elif ns.cmd == "vpn-status":
+        payload = cmd_vpn_status(cfg, cmd_fn, qbit_fetch=qbit_fetch)
+    elif ns.cmd == "container-meta":
+        payload = cmd_container_meta(cfg, ns.container, cmd_fn)
+    else:
+        raise DiagError(f"Unknown command: {ns.cmd}")
+
+    return finalize_json(payload, cfg, list_key=list_key, skip_hex_keys=skip_hex_keys)
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        output = dispatch(sys.argv[1:] if argv is None else argv)
+    except DiagError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(output + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

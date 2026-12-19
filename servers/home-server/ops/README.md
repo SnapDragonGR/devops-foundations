@@ -33,7 +33,7 @@ upgrades are switched off in `/etc/apt/apt.conf.d/99-homelab-no-auto-upgrade`.
 
 1.  Install Debian 13 on the new disk: host name MCPC, user gleb, address 192.168.31.218.
 2.  Install Docker (docker-ce with the compose plugin), the NVIDIA driver and
-    nvidia-container-toolkit, and: `apt install restic sqlite3 jq curl bind9-dnsutils git`.
+    nvidia-container-toolkit, and: `apt install restic sqlite3 jq curl bind9-dnsutils git python3-yaml`.
 3.  Mount the media disk at `/srv/media/data`. If that disk died too, create the folder
     on a new disk; the media itself is not in the backup.
 4.  On the PC, copy the vault to the server:
@@ -83,15 +83,18 @@ to `/srv/agent-outbox/`.
 
 For desktop-driven development (`gleb-fedora`), a dedicated read-only SSH key lets `mcpc-ctl` query `homelab-agent` telemetry without opening an interactive shell on MCPC (`restart` and `reset-config` are blocked at the gate):
 
-- **Install gate script:**
+- **Canonical desktop wrapper:** `servers/home-server/ops/pc/mcpc-ctl` (installed to `~/.local/bin/mcpc-ctl` on `gleb-fedora`) acts as a thin transport wrapper with safe character/length checks and automatic `b64:` encoding for media paths; `homelab-agent-ssh-gate` on MCPC is the single authoritative command allowlist.
+- **Fail-closed diagnostic views:** `homelab-agent-diag` (`/usr/local/bin/homelab-agent-diag`) provides allowlist-projected, strictly scrubbed JSON views across Recyclarr, Radarr/Sonarr, Bazarr, Seerr, Jellyfin (`encoding.xml` & transcode log summaries), `ffprobe` media probing (`/srv/media/data/media` -> `/data/media`), Prowlarr indexers, Gluetun/qBittorrent VPN state, and container runtime metadata, backed by a 3-layer secret tripwire (`DOMAIN`, `EMAIL`, Tailscale/public IPs, and exact credential substrings).
+- **Human-run deploy helper (`sudo homelab-deploy`):** Routine live updates on MCPC run via `sudo homelab-deploy` (`ops`, `compose <service...>`, `restart <service>`) with `--dry-run`, `--allow-dirty`, `--allow-mc`, `--apply-ssh`, and `--full-smoke`. It enforces Step 0 live `homelab-backup`, script/visudo/compose validation, Gluetun + 3 VPN dependent recreate coupling (with 240s port-forward sync polling), `fail2ban` restart coupling on `swag`/`jellyfin`, and post-change `homelab-smoke-test`. (`/etc/homelab-agent/AGENTS.md` is never touched, and `/etc/ssh/sshd_config.d/` is only modified/reloaded with explicit `--apply-ssh` + `sshd -t` auto-revert.)
+- **Install gate & helper scripts:**
   ```bash
-  sudo install -m 755 -o root -g root ~/devops-foundations/servers/home-server/ops/bin/homelab-agent-ssh-gate /usr/local/bin/homelab-agent-ssh-gate
+  sudo ~/devops-foundations/servers/home-server/ops/bin/homelab-deploy ops
   ```
 - **Authorize dedicated read-only key:** append to `/home/agent/.ssh/authorized_keys`:
   ```text
   from="192.168.31.0/24,100.64.0.0/10",restrict,command="/usr/local/bin/homelab-agent-ssh-gate" <pubkey>
   ```
-- **Revoke:** remove that single key line from `/home/agent/.ssh/authorized_keys`. The interactive `ssh mcpc-agent` workflow stays intact alongside it as a fallback.
+- **Revoke:** remove that single key line from `/home/agent/.ssh/authorized_keys`. The interactive `ssh mcpc-agent` workflow stays intact alongside it as a fallback during Phase 1.
 
 ### Local Qwen Read-Only Inspector (`mcpc-qwen`, Phase 2A)
 
