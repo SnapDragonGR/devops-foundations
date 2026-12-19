@@ -1226,15 +1226,23 @@ def cmd_seerr_config(env: DiagEnv) -> dict[str, Any]:
 
 
 def cmd_jellyfin_encoding(env: DiagEnv) -> dict[str, Any]:
-    xml_path = env.config_dir / "jellyfin/config/encoding.xml"
-    if not xml_path.is_file():
-        raise DiagError(f"Jellyfin encoding.xml not found: {xml_path}")
+    candidates = (
+        env.config_dir / "jellyfin/encoding.xml",
+        env.config_dir / "jellyfin/config/encoding.xml",
+        env.config_dir / "jellyfin/data/config/encoding.xml",
+    )
+    xml_path = next((p for p in candidates if p.is_file()), None)
+    if xml_path is None:
+        checked = ", ".join(str(p) for p in candidates)
+        raise DiagError(f"Jellyfin encoding.xml not found (checked: {checked})")
     try:
         root = ET.parse(xml_path).getroot()
     except (OSError, ET.ParseError) as exc:
         raise DiagError(f"Failed parsing Jellyfin encoding.xml: {exc}") from exc
 
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = {
+        "config_path": xml_path.relative_to(env.config_dir).as_posix(),
+    }
     for tag in JELLYFIN_ALLOWED_SCALAR_TAGS:
         node = root.find(tag)
         if node is not None:
@@ -1290,6 +1298,13 @@ def _extract_safe_query_params(text: str) -> dict[str, str]:
             pm = re.search(rf"\b{param}=([^\s&\"']+)", text)
             if pm:
                 extracted[out_key] = urllib.parse.unquote(pm.group(1))
+    if "transcode_reasons" not in extracted:
+        jm = re.search(r'"TranscodeReasons"\s*:\s*\[([^\]]+)\]', text)
+        if jm:
+            tokens = [tok.strip().strip("\"'") for tok in jm.group(1).split(",")]
+            cleaned = [tok for tok in tokens if tok]
+            if cleaned:
+                extracted["transcode_reasons"] = ",".join(cleaned)
     return extracted
 
 
@@ -1343,9 +1358,10 @@ def cmd_jellyfin_transcodes(env: DiagEnv, count: int) -> dict[str, Any]:
                         output_streams.append(line)
                 elif len(input_streams) < 15:
                     input_streams.append(line)
-            for flag in TRANSCODE_ALLOWED_FLAGS:
-                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(flag)}(?![A-Za-z0-9_])", line):
-                    hwflags.add(flag)
+            if not line.startswith("configuration:") and "--enable-" not in line:
+                for flag in TRANSCODE_ALLOWED_FLAGS:
+                    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(flag)}(?![A-Za-z0-9_])", line):
+                        hwflags.add(flag)
             if line.startswith("frame=") and "fps=" in line and "speed=" in line:
                 last_progress = line
             if any(tok in line.lower() for tok in ("error", "failed", "unable to", "invalid data", "conversion failed")):
@@ -1608,6 +1624,7 @@ def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, A
     try:
         with opener.open(login_req, timeout=env.timeout_s) as resp:
             status = resp.status
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
             resp_text = resp.read().decode("utf-8", errors="replace").strip()
     except urllib.error.HTTPError as exc:
         raise DiagError(f"qBittorrent login HTTP {exc.code}") from exc
@@ -1618,13 +1635,24 @@ def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, A
         raise DiagError(f"qBittorrent login unexpected status {status}")
     if status == 200 and resp_text == "Fails.":
         raise DiagError("qBittorrent login failed")
-    if not any(cookie.name in ("SID", "QBT_SID") for cookie in jar):
-        raise DiagError("qBittorrent login succeeded without session cookie")
+
+    raw_cookie_pair: str | None = None
+    has_cookie = any(cookie.name.upper() in ("SID", "QBT_SID") for cookie in jar)
+    if not has_cookie:
+        for sc in set_cookies:
+            cm = re.search(r"(?i)(?:^|;\s*)((?:QBT_)?SID=[^;\s]+)", sc)
+            if cm:
+                raw_cookie_pair = cm.group(1)
+                has_cookie = True
+                break
 
     def get_json(path: str) -> Any:
+        headers = {"Referer": base, "Accept": "application/json"}
+        if raw_cookie_pair:
+            headers["Cookie"] = raw_cookie_pair
         req = urllib.request.Request(
             f"{base}{path}",
-            headers={"Referer": base, "Accept": "application/json"},
+            headers=headers,
             method="GET",
         )
         try:
@@ -1638,6 +1666,7 @@ def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, A
             raise DiagError(f"qBittorrent invalid JSON on {path}: {exc}") from exc
 
     return {
+        "auth_cookie_received": has_cookie,
         "preferences": get_json("/api/v2/app/preferences"),
         "torrents": get_json("/api/v2/torrents/info"),
     }
@@ -1723,6 +1752,7 @@ def cmd_vpn_status(
     return {
         "gluetun_forwarded_port": _as_int(fwd_port) if fwd_port else None,
         "qbit_conf_interface": qbit_conf_if,
+        "qbittorrent_auth_cookie_received": bool(qbit_data.get("auth_cookie_received", False)),
         "qbittorrent_preferences": prefs_out,
         "torrents_summary": {
             "total_count": len(sorted_torrents),
