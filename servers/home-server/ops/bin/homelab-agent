@@ -109,7 +109,7 @@ valid_arr_app() {
 
 valid_journal_unit() {
   case "$1" in
-    homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
+    homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-sub-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
     *) die "unit not on journal allowlist: ${1:-none}" ;;
   esac
 }

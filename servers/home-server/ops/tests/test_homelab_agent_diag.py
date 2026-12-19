@@ -513,12 +513,28 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
             self.assertEqual(json.loads(seerr)["radarr"][0]["activeProfileName"], "HD Bluray + WEB")
 
             jf_enc = json.loads(diag.dispatch(["jellyfin-encoding"], env=env))
+            self.assertEqual(jf_enc["config_path"], "jellyfin/config/encoding.xml")
             self.assertEqual(jf_enc["HardwareAccelerationType"], "nvenc")
             self.assertEqual(jf_enc["HardwareDecodingCodecs"], ["h264", "hevc"])
 
+            # LinuxServer.io default path takes precedence when present
+            (env.config_dir / "jellyfin/encoding.xml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<EncodingOptions>
+  <HardwareAccelerationType>nvenc</HardwareAccelerationType>
+  <EnableSubtitleExtraction>false</EnableSubtitleExtraction>
+</EncodingOptions>
+""",
+                encoding="utf-8",
+            )
+            jf_lsio = json.loads(diag.dispatch(["jellyfin-encoding"], env=env))
+            self.assertEqual(jf_lsio["config_path"], "jellyfin/encoding.xml")
+            self.assertFalse(jf_lsio["EnableSubtitleExtraction"])
+
             tlog = env.config_dir / "jellyfin/log/FFmpeg.Transcode-2026-12-18_01.log"
             tlog.write_text(
-                """http://192.168.31.218:8096/videos/123/main.m3u8?VideoCodec=h264&AudioCodec=aac&TranscodeReasons=SubtitleCodecNotSupported&api_key=example_jellyfin_api_key_01
+                """{"TranscodeReasons":["AudioCodecNotSupported"]}
+  configuration: --enable-libx264 --enable-libx265 --enable-cuda
 Input #0, matroska,webm, from '/data/media/tv/Better Call Saul/S03E01.mkv':
   Stream #0:0(eng): Video: hevc (Main 10)
   Stream #0:2(eng): Subtitle: hdmv_pgs_subtitle
@@ -532,8 +548,10 @@ frame= 1200 fps= 95.2 q=20.0 size=N/A time=00:00:50.00 bitrate=N/A speed=3.96x
             tr_raw = diag.dispatch(["jellyfin-transcodes", "1"], env=env)
             self.assertNotIn("example_jellyfin_api_key_01", tr_raw)
             tr = json.loads(tr_raw)["transcodes"][0]
-            self.assertEqual(tr["transcode_reasons"], "SubtitleCodecNotSupported")
+            self.assertEqual(tr["transcode_reasons"], "AudioCodecNotSupported")
             self.assertIn("h264_nvenc", tr["hwaccel_flags"])
+            self.assertNotIn("libx264", tr["hwaccel_flags"])
+            self.assertNotIn("libx265", tr["hwaccel_flags"])
 
             def fake_inspect(argv: list[str]):
                 return subprocess.CompletedProcess(
@@ -569,7 +587,13 @@ frame= 1200 fps= 95.2 q=20.0 size=N/A time=00:00:50.00 bitrate=N/A speed=3.96x
 
 
 class TestQbit204AndMediaProbe(unittest.TestCase, DiagFixtureMixin):
-    def _run_qbit_server_test(self, login_status: int, login_body: bytes, set_cookie: bool):
+    def _run_qbit_server_test(
+        self,
+        login_status: int,
+        login_body: bytes,
+        set_cookie: bool,
+        prefs_status: int = 200,
+    ):
         with tempfile.TemporaryDirectory() as td:
             env = self.make_env(Path(td))
             (env.config_dir / "qbittorrent/qBittorrent/qBittorrent.conf").write_text(
@@ -593,6 +617,10 @@ class TestQbit204AndMediaProbe(unittest.TestCase, DiagFixtureMixin):
 
                 def do_GET(self):
                     if self.path == "/api/v2/app/preferences":
+                        if prefs_status != 200:
+                            self.send_response(prefs_status)
+                            self.end_headers()
+                            return
                         payload = {
                             "listen_port": 41234,
                             "current_interface_name": "tun0",
@@ -661,12 +689,26 @@ class TestQbit204AndMediaProbe(unittest.TestCase, DiagFixtureMixin):
         self.assertNotIn("example_qbit_hash_000000001", raw_204)
         data = json.loads(raw_204)
         self.assertEqual(data["gluetun_forwarded_port"], 41234)
+        self.assertTrue(data["qbittorrent_auth_cookie_received"])
         self.assertEqual(data["qbittorrent_preferences"]["listen_port"], 41234)
         self.assertEqual(data["torrents_summary"]["total_count"], 1)
 
         raw_200 = self._run_qbit_server_test(200, b"Ok.", True)
-        self.assertEqual(json.loads(raw_200)["gluetun_forwarded_port"], 41234)
+        data_200 = json.loads(raw_200)
+        self.assertEqual(data_200["gluetun_forwarded_port"], 41234)
+        self.assertTrue(data_200["qbittorrent_auth_cookie_received"])
 
+        # LAN subnet whitelist: 200 Ok. without Set-Cookie, preferences returns 200
+        raw_wl = self._run_qbit_server_test(200, b"Ok.", False, prefs_status=200)
+        data_wl = json.loads(raw_wl)
+        self.assertFalse(data_wl["qbittorrent_auth_cookie_received"])
+        self.assertEqual(data_wl["qbittorrent_preferences"]["listen_port"], 41234)
+
+        # No cookie and preferences returns 403 -> fail closed
+        with self.assertRaises(diag.DiagError):
+            self._run_qbit_server_test(200, b"Ok.", False, prefs_status=403)
+
+        # Explicit Fails. body -> fail closed
         with self.assertRaises(diag.DiagError):
             self._run_qbit_server_test(200, b"Fails.", False)
 

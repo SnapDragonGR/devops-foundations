@@ -110,7 +110,7 @@ case "$cmd" in
   journal)
     (( ${#parts[@]} == 2 || ${#parts[@]} == 3 )) || die "usage: journal <unit> [1-300]"
     case "${parts[1]}" in
-      homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
+      homelab-backup|homelab-update|homelab-postboot-verify|homelab-media-clean|homelab-sub-clean|homelab-agent-check|docker|firewalld|ssh|tailscaled|audiobook-import) ;;
       *) die "unit not on journal allowlist: ${parts[1]}" ;;
     esac
     if (( ${#parts[@]} == 3 )); then

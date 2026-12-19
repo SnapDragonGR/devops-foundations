@@ -14,12 +14,16 @@ Secrets are NOT in this repo. They are in `/etc/homelab/` on the server (mode 60
 - Monthly (PC): `mcpc-restore-test` proves that the copy can be restored.
 - Thursday 02:00 (server): `homelab-update`. Snapshot, Debian updates, new container
   images, health check, rollback if something broke, reboot if needed.
+- Every 30 minutes (server): `homelab-sub-clean`. Extracts missing clean EN/RU/ZH `.srt`
+  text tracks, strips embedded MKV subtitle streams atomically (hardlink-safe), and
+  removes `.idx`/`.sub`/`.sup` bitmap sidecars (defers while Jellyfin playback is active).
 
 ## Useful commands (server)
 
     sudo homelab-status                      # last backup, last update, snapshots, quarantine
     sudo homelab-smoke-test                  # the health check
     sudo homelab-update --dry-run            # show what the update would do
+    sudo homelab-sub-clean --dry-run         # preview subtitle extraction/strip/sidecar cleanup
     sudo homelab-rollback RUN APP            # put one app back (RUN = name of a folder
                                              # /var/lib/homelab-update/run-RUN)
     ls /var/log/homelab-update/              # one log per update run

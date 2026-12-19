@@ -1,0 +1,11 @@
+[Unit]
+Description=Homelab subtitle cleanup (extract EN/RU/ZH SRT, strip embedded MKV subs & bitmap sidecars)
+After=docker.service
+OnFailure=homelab-notify-failure@%n.service
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/bin/homelab-sub-clean
+SuccessExitStatus=75

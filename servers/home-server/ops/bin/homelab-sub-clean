@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""homelab-sub-clean - extract clean EN/RU/ZH SRTs, strip embedded MKV subs, remove bitmap sidecars.
+
+Fail-closed and hardlink-safe:
+  - Extracts missing EN/RU/ZH text subtitle tracks to sidecar .srt files (skipping
+    bitmap codecs, forced/commentary/signs tracks, and validating cue count & size).
+  - Remuxes MKVs with zero embedded subtitle streams into a hidden temp file,
+    verifies video/audio stream counts, duration, and size ratio via ffprobe,
+    then atomically replaces the media file via os.replace() (preserving any
+    qBittorrent hardlink inode under /srv/media/data/torrents/).
+  - Removes bitmap sidecar files (.idx/.sub/.sup) next to library videos.
+  - Skips recently modified files (< 120s), acquires a non-blocking flock, and
+    defers (exit 75) while Jellyfin has an active playback session.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+
+TARGET_LANGS: tuple[str, ...] = ("en", "ru", "zh")
+LANG_MAP: dict[str, str] = {
+    "en": "en",
+    "eng": "en",
+    "ru": "ru",
+    "rus": "ru",
+    "zh": "zh",
+    "chi": "zh",
+    "zho": "zh",
+    "cmn": "zh",
+}
+TEXT_SUB_CODECS: frozenset[str] = frozenset({"subrip", "srt", "ass", "ssa", "webvtt", "mov_text"})
+BITMAP_SIDECAR_EXTS: frozenset[str] = frozenset({".idx", ".sub", ".sup"})
+VIDEO_EXTS: frozenset[str] = frozenset({".mkv", ".mp4"})
+
+REJECT_TITLE_RE = re.compile(r"\b(?:forced|commentary|director|cast|trivia|signs|songs)\b", re.IGNORECASE)
+SDH_TITLE_RE = re.compile(r"\b(?:sdh|hearing|hi|cc)\b", re.IGNORECASE)
+ZH_SIMP_RE = re.compile(r"\b(?:simplified|chs|hans|gb|sc)\b", re.IGNORECASE)
+ZH_TRAD_RE = re.compile(r"\b(?:traditional|cht|hant|big5|tc)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class SubCleanEnv:
+    """Runtime paths and thresholds (overridable for unit tests)."""
+
+    media_root: Path = Path("/srv/media/data/media")
+    scan_subdirs: tuple[str, ...] = ("movies", "tv")
+    jellyfin_media_mount: str = "/data/media"
+    docker_bin: str = "/usr/bin/docker"
+    jellyfin_container: str = "jellyfin"
+    container_uid_gid: str = "1000:1000"
+    lock_file: Path = Path("/run/homelab-sub-clean.lock")
+    jellyfin_url: str = "http://192.168.31.218:8096"
+    env_file: Path = Path("/etc/homelab/media-clean.env")
+    min_file_age_s: float = 120.0
+    min_srt_bytes: int = 500
+    min_srt_cues: int = 10
+    min_remux_size_ratio: float = 0.80
+    max_duration_delta_s: float = 5.0
+    min_extra_free_bytes: int = 512 * 1024 * 1024
+
+
+@dataclass
+class RunStats:
+    scanned: int = 0
+    extracted_srts: int = 0
+    stripped_mkvs: int = 0
+    removed_bitmap_sidecars: int = 0
+    skipped_clean: int = 0
+    skipped_recent: int = 0
+    errors: int = 0
+
+
+SubprocessFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+HttpJsonFn = Callable[[str, str, dict[str, str], float], Any]
+
+
+def _default_run_cmd(argv: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def _default_http_json(method: str, url: str, headers: dict[str, str], timeout_s: float) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", **headers}, method=method)
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        body = resp.read()
+        if not body:
+            return None
+        return json.loads(body.decode("utf-8"))
+
+
+def _read_env_key(path: Path, var_name: str) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if not line.startswith(f"{var_name}="):
+            continue
+        val = line.split("=", 1)[1].strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        return val.strip() or None
+    return None
+
+
+def _jf_headers(jf_key: str) -> dict[str, str]:
+    auth = (
+        f'MediaBrowser Token="{jf_key}", '
+        'Client="homelab-sub-clean", Device="MCPC", DeviceId="mcpc-sub-clean", Version="1.0"'
+    )
+    return {"Authorization": auth}
+
+
+def has_active_playback(env: SubCleanEnv, http_json: HttpJsonFn) -> bool:
+    jf_key = _read_env_key(env.env_file, "JELLYFIN_API_KEY")
+    if not jf_key:
+        return False
+    url = f"{env.jellyfin_url.rstrip('/')}/Sessions"
+    try:
+        sessions = http_json("GET", url, _jf_headers(jf_key), 5.0)
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+        print(f"WARNING: could not check Jellyfin sessions ({exc}); proceeding.", file=sys.stderr)
+        return False
+    if not isinstance(sessions, list):
+        return False
+    return any(isinstance(s, dict) and bool(s.get("NowPlayingItem")) for s in sessions)
+
+
+def trigger_jellyfin_refresh(env: SubCleanEnv, http_json: HttpJsonFn) -> None:
+    jf_key = _read_env_key(env.env_file, "JELLYFIN_API_KEY")
+    if not jf_key:
+        return
+    url = f"{env.jellyfin_url.rstrip('/')}/Library/Refresh"
+    try:
+        http_json("POST", url, _jf_headers(jf_key), 10.0)
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+        print(f"WARNING: could not trigger Jellyfin library refresh ({exc}).", file=sys.stderr)
+
+
+def _to_container_path(host_path: Path, media_root_real: Path, jellyfin_mount: str) -> str:
+    rel = host_path.relative_to(media_root_real)
+    return f"{jellyfin_mount.rstrip('/')}/{rel.as_posix()}"
+
+
+def _is_recent(path: Path, min_age_s: float, now: float) -> bool:
+    if min_age_s <= 0:
+        return False
+    try:
+        age = now - path.stat().st_mtime
+    except OSError:
+        return True
+    return age < min_age_s
+
+
+def has_sidecar_for_lang(video_path: Path, lang: str) -> bool:
+    stem_low = video_path.stem.lower()
+    exact = f"{stem_low}.{lang}.srt"
+    prefix = f"{stem_low}.{lang}."
+    try:
+        for entry in video_path.parent.iterdir():
+            if not entry.is_file():
+                continue
+            name_low = entry.name.lower()
+            if name_low == exact or (name_low.startswith(prefix) and name_low.endswith(".srt")):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def find_bitmap_sidecars(video_path: Path) -> list[Path]:
+    stem_low = video_path.stem.lower()
+    prefix = f"{stem_low}."
+    found: list[Path] = []
+    try:
+        for entry in sorted(video_path.parent.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file():
+                continue
+            name_low = entry.name.lower()
+            ext = entry.suffix.lower()
+            if ext not in BITMAP_SIDECAR_EXTS:
+                continue
+            if name_low == f"{stem_low}{ext}" or (name_low.startswith(prefix) and name_low.endswith(ext)):
+                found.append(entry)
+    except OSError:
+        return []
+    return found
+
+
+def normalize_lang(raw_lang: Any) -> str | None:
+    if not isinstance(raw_lang, str):
+        return None
+    return LANG_MAP.get(raw_lang.strip().lower())
+
+
+def select_best_text_stream(streams: list[dict[str, Any]], target_lang: str) -> dict[str, Any] | None:
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for st in streams:
+        if st.get("codec_type") != "subtitle":
+            continue
+        codec = str(st.get("codec_name") or "").strip().lower()
+        if codec not in TEXT_SUB_CODECS:
+            continue
+        tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
+        lang = normalize_lang(tags.get("language"))
+        if lang != target_lang:
+            continue
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        if int(disp.get("forced") or 0) == 1 or int(disp.get("comment") or 0) == 1:
+            continue
+        title = str(tags.get("title") or "")
+        if REJECT_TITLE_RE.search(title):
+            continue
+
+        if codec in ("subrip", "srt"):
+            score = 20
+        elif codec == "webvtt":
+            score = 10
+        else:
+            score = 5
+
+        if int(disp.get("hearing_impaired") or 0) == 1 or SDH_TITLE_RE.search(title):
+            score -= 15
+
+        if target_lang == "zh":
+            if ZH_SIMP_RE.search(title):
+                score += 15
+            elif ZH_TRAD_RE.search(title):
+                score -= 5
+
+        idx = int(st.get("index", 999999))
+        candidates.append((score, idx, st))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    return candidates[0][2]
+
+
+def _stream_indices(probe: dict[str, Any]) -> tuple[list[int], list[int], list[dict[str, Any]]]:
+    video_idxs: list[int] = []
+    audio_idxs: list[int] = []
+    sub_streams: list[dict[str, Any]] = []
+    for st in probe.get("streams") or []:
+        if not isinstance(st, dict) or "index" not in st:
+            continue
+        ctype = st.get("codec_type")
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        if ctype == "video":
+            if int(disp.get("attached_pic") or 0) != 1:
+                video_idxs.append(int(st["index"]))
+        elif ctype == "audio":
+            audio_idxs.append(int(st["index"]))
+        elif ctype == "subtitle":
+            sub_streams.append(st)
+    return video_idxs, audio_idxs, sub_streams
+
+
+def _probe_duration(probe: dict[str, Any]) -> float:
+    fmt = probe.get("format") if isinstance(probe.get("format"), dict) else {}
+    raw = fmt.get("duration")
+    if raw is None:
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def ffprobe_container_file(
+    env: SubCleanEnv,
+    container_path: str,
+    run_cmd: SubprocessFn,
+) -> dict[str, Any]:
+    argv = [
+        env.docker_bin,
+        "exec",
+        env.jellyfin_container,
+        "/usr/lib/jellyfin-ffmpeg/ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "--",
+        container_path,
+    ]
+    res = run_cmd(argv, 30.0)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffprobe failed (exit {res.returncode}) for {container_path}: {res.stderr.strip()[:200]}")
+    try:
+        parsed = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid ffprobe JSON for {container_path}: {exc}") from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("streams"), list):
+        raise RuntimeError(f"unexpected ffprobe schema for {container_path}")
+    return parsed
+
+
+def validate_srt_file(path: Path, env: SubCleanEnv) -> tuple[bool, str]:
+    try:
+        size = path.stat().st_size
+        if size < env.min_srt_bytes:
+            return False, f"too small ({size} < {env.min_srt_bytes} bytes)"
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, f"read error: {exc}"
+    cues = sum(1 for line in content.splitlines() if "-->" in line)
+    if cues < env.min_srt_cues:
+        return False, f"too few cues ({cues} < {env.min_srt_cues})"
+    return True, f"{size} bytes, {cues} cues"
+
+
+def verify_remuxed_mkv(
+    env: SubCleanEnv,
+    orig_size: int,
+    orig_duration: float,
+    orig_video_count: int,
+    orig_audio_count: int,
+    tmp_path: Path,
+    tmp_probe: dict[str, Any],
+) -> tuple[bool, str]:
+    try:
+        tmp_size = tmp_path.stat().st_size
+    except OSError as exc:
+        return False, f"stat failed: {exc}"
+    if tmp_size <= 0:
+        return False, "remux output is empty"
+    min_size = int(orig_size * env.min_remux_size_ratio)
+    if tmp_size < min_size:
+        return False, f"remux too small ({tmp_size} < {min_size} bytes)"
+
+    v_idxs, a_idxs, s_streams = _stream_indices(tmp_probe)
+    if len(v_idxs) != orig_video_count:
+        return False, f"video stream count mismatch ({len(v_idxs)} != {orig_video_count})"
+    if len(a_idxs) != orig_audio_count:
+        return False, f"audio stream count mismatch ({len(a_idxs)} != {orig_audio_count})"
+    if len(s_streams) != 0:
+        return False, f"remux still has {len(s_streams)} subtitle stream(s)"
+
+    if orig_duration > 0:
+        tmp_duration = _probe_duration(tmp_probe)
+        allowed_delta = max(env.max_duration_delta_s, orig_duration * 0.01)
+        if abs(tmp_duration - orig_duration) > allowed_delta:
+            return False, f"duration mismatch ({tmp_duration:.1f}s vs {orig_duration:.1f}s)"
+
+    return True, f"{tmp_size} bytes, v={len(v_idxs)}, a={len(a_idxs)}, subs=0"
+
+
+def _apply_owner_and_mode(path: Path, mode: int, uid: int, gid: int) -> None:
+    os.chmod(path, mode)
+    if os.geteuid() == 0:
+        os.chown(path, uid, gid)
+
+
+def _cleanup_temps(paths: list[Path]) -> None:
+    for p in paths:
+        try:
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _resolve_scan_targets(env: SubCleanEnv, rel_override: str | None) -> tuple[Path, list[Path]]:
+    if not env.media_root.is_dir():
+        raise RuntimeError(f"Media root missing: {env.media_root}")
+    root_real = env.media_root.resolve()
+
+    if rel_override is not None:
+        if not rel_override or "\\" in rel_override or rel_override.startswith("/"):
+            raise RuntimeError(f"Invalid relative --path: {rel_override!r}")
+        if ".." in PurePosixPath(rel_override).parts:
+            raise RuntimeError(f"Path traversal not allowed in --path: {rel_override!r}")
+        target = (root_real / rel_override).resolve()
+        if not target.is_relative_to(root_real):
+            raise RuntimeError(f"--path escapes media root: {rel_override!r}")
+        if not target.exists():
+            raise RuntimeError(f"--path not found: {target}")
+        if target.is_file():
+            if target.name.startswith(".") or target.suffix.lower() not in VIDEO_EXTS:
+                return root_real, []
+            return root_real, [target]
+        scan_roots = [target]
+    else:
+        scan_roots = [
+            (root_real / sub).resolve()
+            for sub in env.scan_subdirs
+            if (root_real / sub).is_dir()
+        ]
+
+    videos: list[Path] = []
+    for base in scan_roots:
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.suffix.lower() in VIDEO_EXTS and fpath.is_file():
+                    resolved = fpath.resolve()
+                    if resolved.is_relative_to(root_real):
+                        videos.append(resolved)
+    return root_real, videos
+
+
+def process_video(
+    video_path: Path,
+    root_real: Path,
+    env: SubCleanEnv,
+    stats: RunStats,
+    *,
+    dry_run: bool,
+    now: float,
+    run_cmd: SubprocessFn,
+) -> bool:
+    """Process one video file. Returns True if any live mutation occurred."""
+    stats.scanned += 1
+    changed = False
+    rel_display = video_path.relative_to(root_real).as_posix()
+
+    # 1. Remove bitmap sidecars (.idx/.sub/.sup) next to video files.
+    for sidecar in find_bitmap_sidecars(video_path):
+        if _is_recent(sidecar, env.min_file_age_s, now):
+            print(f"SKIP (recent sidecar): {sidecar.relative_to(root_real).as_posix()}")
+            continue
+        if dry_run:
+            print(f"DRY-RUN remove bitmap sidecar: {sidecar.relative_to(root_real).as_posix()}")
+            stats.removed_bitmap_sidecars += 1
+        else:
+            try:
+                sidecar.unlink()
+                print(f"REMOVED bitmap sidecar: {sidecar.relative_to(root_real).as_posix()}")
+                stats.removed_bitmap_sidecars += 1
+                changed = True
+            except OSError as exc:
+                print(f"ERROR removing {sidecar}: {exc}", file=sys.stderr)
+                stats.errors += 1
+
+    # 2. Only MKV files undergo embedded subtitle extraction + strip.
+    if video_path.suffix.lower() != ".mkv":
+        return changed
+    if _is_recent(video_path, env.min_file_age_s, now):
+        print(f"SKIP (recent file): {rel_display}")
+        stats.skipped_recent += 1
+        return changed
+
+    container_path = _to_container_path(video_path, root_real, env.jellyfin_media_mount)
+    try:
+        probe = ffprobe_container_file(env, container_path, run_cmd)
+    except RuntimeError as exc:
+        print(f"ERROR {rel_display}: {exc}", file=sys.stderr)
+        stats.errors += 1
+        return changed
+
+    video_idxs, audio_idxs, sub_streams = _stream_indices(probe)
+    if not sub_streams:
+        stats.skipped_clean += 1
+        return changed
+    if not video_idxs:
+        print(f"ERROR {rel_display}: zero non-attached video streams; refusing remux.", file=sys.stderr)
+        stats.errors += 1
+        return changed
+
+    orig_stat = video_path.stat()
+    orig_duration = _probe_duration(probe)
+    pid = os.getpid()
+    temps: list[Path] = []
+
+    try:
+        # 2a. Extract missing EN/RU/ZH text subtitle tracks.
+        for lang in TARGET_LANGS:
+            if has_sidecar_for_lang(video_path, lang):
+                continue
+            chosen = select_best_text_stream(sub_streams, lang)
+            if chosen is None:
+                continue
+            stream_idx = int(chosen["index"])
+            if dry_run:
+                print(f"DRY-RUN extract {lang}.srt (stream #{stream_idx}): {rel_display}")
+                stats.extracted_srts += 1
+                continue
+
+            tmp_srt = video_path.parent / f".homelab-sub-clean.{pid}.{lang}.tmp.srt"
+            temps.append(tmp_srt)
+            tmp_srt_container = _to_container_path(tmp_srt, root_real, env.jellyfin_media_mount)
+            argv = [
+                env.docker_bin,
+                "exec",
+                "-u",
+                env.container_uid_gid,
+                env.jellyfin_container,
+                "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                container_path,
+                "-map",
+                f"0:{stream_idx}",
+                "-c:s",
+                "srt",
+                "-f",
+                "srt",
+                "--",
+                tmp_srt_container,
+            ]
+            res = run_cmd(argv, 180.0)
+            if res.returncode != 0:
+                print(f"WARNING {rel_display}: extract {lang} failed (exit {res.returncode}); skipping for Bazarr.", file=sys.stderr)
+                _cleanup_temps([tmp_srt])
+                continue
+
+            ok, detail = validate_srt_file(tmp_srt, env)
+            if not ok:
+                print(f"WARNING {rel_display}: extracted {lang}.srt rejected ({detail}); skipping for Bazarr.", file=sys.stderr)
+                _cleanup_temps([tmp_srt])
+                continue
+
+            dest_srt = video_path.with_name(f"{video_path.stem}.{lang}.srt")
+            _apply_owner_and_mode(tmp_srt, 0o644, orig_stat.st_uid, orig_stat.st_gid)
+            os.replace(tmp_srt, dest_srt)
+            print(f"EXTRACTED {dest_srt.name} ({detail}): {rel_display}")
+            stats.extracted_srts += 1
+            changed = True
+
+        # 2b. Remux MKV without any embedded subtitle streams.
+        if dry_run:
+            print(f"DRY-RUN strip {len(sub_streams)} embedded sub stream(s): {rel_display}")
+            stats.stripped_mkvs += 1
+            return changed
+
+        free_bytes = shutil.disk_usage(video_path.parent).free
+        needed_bytes = orig_stat.st_size + env.min_extra_free_bytes
+        if free_bytes < needed_bytes:
+            print(
+                f"ERROR {rel_display}: insufficient free space ({free_bytes} < {needed_bytes} bytes); refusing remux.",
+                file=sys.stderr,
+            )
+            stats.errors += 1
+            return changed
+
+        tmp_mkv = video_path.parent / f".homelab-sub-clean.{pid}.tmp"
+        temps.append(tmp_mkv)
+        tmp_mkv_container = _to_container_path(tmp_mkv, root_real, env.jellyfin_media_mount)
+
+        map_args: list[str] = []
+        for idx in video_idxs:
+            map_args.extend(["-map", f"0:{idx}"])
+        for idx in audio_idxs:
+            map_args.extend(["-map", f"0:{idx}"])
+
+        remux_argv = [
+            env.docker_bin,
+            "exec",
+            "-u",
+            env.container_uid_gid,
+            env.jellyfin_container,
+            "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-i",
+            container_path,
+            *map_args,
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "0",
+            "-c",
+            "copy",
+            "-f",
+            "matroska",
+            "--",
+            tmp_mkv_container,
+        ]
+        res = run_cmd(remux_argv, 600.0)
+        if res.returncode != 0:
+            print(f"ERROR {rel_display}: remux failed (exit {res.returncode}): {res.stderr.strip()[:200]}", file=sys.stderr)
+            stats.errors += 1
+            return changed
+
+        tmp_probe = ffprobe_container_file(env, tmp_mkv_container, run_cmd)
+        ok, detail = verify_remuxed_mkv(
+            env,
+            orig_stat.st_size,
+            orig_duration,
+            len(video_idxs),
+            len(audio_idxs),
+            tmp_mkv,
+            tmp_probe,
+        )
+        if not ok:
+            print(f"ERROR {rel_display}: remux verification failed ({detail}); original untouched.", file=sys.stderr)
+            stats.errors += 1
+            return changed
+
+        _apply_owner_and_mode(tmp_mkv, orig_stat.st_mode & 0o777, orig_stat.st_uid, orig_stat.st_gid)
+        os.replace(tmp_mkv, video_path)
+        print(f"STRIPPED {len(sub_streams)} sub stream(s) ({detail}): {rel_display}")
+        stats.stripped_mkvs += 1
+        changed = True
+        return changed
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR {rel_display}: {exc}", file=sys.stderr)
+        stats.errors += 1
+        return changed
+    finally:
+        _cleanup_temps(temps)
+
+
+def run_sub_clean(
+    *,
+    env: SubCleanEnv | None = None,
+    dry_run: bool = False,
+    rel_path: str | None = None,
+    ignore_active_playback: bool = False,
+    now: float | None = None,
+    run_cmd: SubprocessFn = _default_run_cmd,
+    http_json: HttpJsonFn = _default_http_json,
+) -> tuple[int, RunStats]:
+    cfg = env or SubCleanEnv()
+    stats = RunStats()
+    current_time = time.time() if now is None else now
+
+    cfg.lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = cfg.lock_file.open("a+")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another homelab-sub-clean run is already active; exiting 75.")
+            return 75, stats
+
+        if not dry_run and not ignore_active_playback and has_active_playback(cfg, http_json):
+            print("Jellyfin playback active; deferring subtitle cleanup (exit 75).")
+            return 75, stats
+
+        try:
+            root_real, videos = _resolve_scan_targets(cfg, rel_path)
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            stats.errors += 1
+            return 1, stats
+
+        any_mutated = False
+        for video in videos:
+            mutated = process_video(
+                video,
+                root_real,
+                cfg,
+                stats,
+                dry_run=dry_run,
+                now=current_time,
+                run_cmd=run_cmd,
+            )
+            any_mutated = any_mutated or mutated
+
+        if any_mutated and not dry_run:
+            trigger_jellyfin_refresh(cfg, http_json)
+
+        print(
+            f"Summary: scanned={stats.scanned} extracted_srts={stats.extracted_srts} "
+            f"stripped_mkvs={stats.stripped_mkvs} removed_bitmap_sidecars={stats.removed_bitmap_sidecars} "
+            f"skipped_clean={stats.skipped_clean} skipped_recent={stats.skipped_recent} errors={stats.errors}"
+        )
+        return (1 if stats.errors > 0 else 0), stats
+    finally:
+        lock_fh.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Clean embedded MKV subtitles and bitmap sidecars safely.")
+    parser.add_argument("--dry-run", action="store_true", help="Report planned actions without modifying files.")
+    parser.add_argument("--path", dest="rel_path", default=None, help="Restrict scan to a relative file or subdir.")
+    parser.add_argument(
+        "--ignore-active-playback",
+        action="store_true",
+        help="Run even if Jellyfin reports an active playback session.",
+    )
+    ns = parser.parse_args(argv)
+    rc, _ = run_sub_clean(
+        dry_run=ns.dry_run,
+        rel_path=ns.rel_path,
+        ignore_active_playback=ns.ignore_active_playback,
+    )
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
