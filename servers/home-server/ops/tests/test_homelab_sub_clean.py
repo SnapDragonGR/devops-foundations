@@ -47,6 +47,14 @@ def _set_old_mtime(path: Path, age_s: float = 600.0) -> None:
     os.utime(path, (ts, ts))
 
 
+def _extract_ffmpeg_outputs(argv: list[str]) -> list[tuple[str, str]]:
+    outputs: list[tuple[str, str]] = []
+    for i, token in enumerate(argv):
+        if token == "-f" and i + 2 < len(argv):
+            outputs.append((argv[i + 1], argv[i + 2]))
+    return outputs
+
+
 class TestTrackSelection(unittest.TestCase):
     def test_ranking_skips_bitmap_forced_commentary_and_prefers_clean_and_chs(self):
         streams = [
@@ -139,20 +147,20 @@ class TestSubCleanPipeline(unittest.TestCase):
             )
             stripped_probe = self._base_probe(subs=[])
             stripped_bytes = b"STRIPPED_MKV_CONTENT_" * 190
-            extract_calls: list[list[str]] = []
+            ffmpeg_calls: list[list[str]] = []
 
             def fake_run(argv: list[str], _timeout: float):
                 if "ffprobe" in argv[3]:
                     target = argv[-1]
                     data = stripped_probe if ".tmp" in target else orig_probe
                     return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data), stderr="")
-                out_container = argv[-1]
-                out_host = env.media_root / out_container.removeprefix("/data/media/")
-                if out_container.endswith(".tmp.srt"):
-                    extract_calls.append(argv)
-                    out_host.write_text(_valid_srt_text(12), encoding="utf-8")
-                else:
-                    out_host.write_bytes(stripped_bytes)
+                ffmpeg_calls.append(argv)
+                for fmt, out_container in _extract_ffmpeg_outputs(argv):
+                    out_host = env.media_root / out_container.removeprefix("/data/media/")
+                    if fmt == "srt":
+                        out_host.write_text(_valid_srt_text(12), encoding="utf-8")
+                    else:
+                        out_host.write_bytes(stripped_bytes)
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
             http_calls: list[tuple[str, str]] = []
@@ -169,9 +177,10 @@ class TestSubCleanPipeline(unittest.TestCase):
             self.assertEqual(stats.stripped_mkvs, 1)
             self.assertEqual(stats.removed_bitmap_sidecars, 3)
 
-            # Only Russian extracted (EN and ZH already have sidecars)
-            self.assertEqual(len(extract_calls), 1)
-            self.assertIn("0:3", extract_calls[0])
+            # Single-pass ffmpeg: 1 invocation extracts Russian (0:3) AND strips MKV (no "--" sentinel).
+            self.assertEqual(len(ffmpeg_calls), 1)
+            self.assertIn("0:3", ffmpeg_calls[0])
+            self.assertNotIn("--", ffmpeg_calls[0])
             self.assertEqual(en_srt.read_text(encoding="utf-8"), "KEEP_EN")
             self.assertEqual(zh_hi_srt.read_text(encoding="utf-8"), "KEEP_ZH_HI")
             self.assertTrue((mdir / "Sample Movie (2026).ru.srt").is_file())
@@ -211,11 +220,12 @@ class TestSubCleanPipeline(unittest.TestCase):
                 if "ffprobe" in argv[3]:
                     data = stripped_probe if ".tmp" in argv[-1] else orig_probe
                     return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data), stderr="")
-                out_host = env.media_root / argv[-1].removeprefix("/data/media/")
-                if argv[-1].endswith(".tmp.srt"):
-                    out_host.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
-                else:
-                    out_host.write_bytes(b"X" * 1900)
+                for fmt, out_container in _extract_ffmpeg_outputs(argv):
+                    out_host = env.media_root / out_container.removeprefix("/data/media/")
+                    if fmt == "srt":
+                        out_host.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+                    else:
+                        out_host.write_bytes(b"X" * 1900)
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
             rc, stats = sc.run_sub_clean(
@@ -256,8 +266,12 @@ class TestSubCleanPipeline(unittest.TestCase):
                         if "ffprobe" in argv[3]:
                             data = remux_probe if ".tmp" in argv[-1] else orig_probe
                             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data), stderr="")
-                        out_host = env.media_root / argv[-1].removeprefix("/data/media/")
-                        out_host.write_bytes(bad_bytes)
+                        for fmt, out_container in _extract_ffmpeg_outputs(argv):
+                            out_host = env.media_root / out_container.removeprefix("/data/media/")
+                            if fmt == "srt":
+                                out_host.write_text(_valid_srt_text(12), encoding="utf-8")
+                            else:
+                                out_host.write_bytes(bad_bytes)
                         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
                     rc, stats = sc.run_sub_clean(
@@ -331,6 +345,62 @@ class TestSubCleanPipeline(unittest.TestCase):
             self.assertEqual(stats.removed_bitmap_sidecars, 1)
             self.assertTrue(sub.exists())
             self.assertEqual(old_dirty.read_bytes(), b"DIRTY")
+
+    def test_single_pass_fallback_on_sub_error_and_stale_tmp_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = self._make_env(root)
+            mdir = env.media_root / "movies/Fallback Test"
+            mdir.mkdir(parents=True)
+            mkv = mdir / "Fallback Test.mkv"
+            orig = b"ORIGINAL_MKV_" * 200
+            mkv.write_bytes(orig)
+            _set_old_mtime(mkv)
+
+            stale_tmp = mdir / ".homelab-sub-clean.99999.tmp"
+            stale_tmp.write_bytes(b"STALE")
+            _set_old_mtime(stale_tmp, age_s=900.0)
+
+            fresh_tmp = mdir / ".homelab-sub-clean.88888.tmp"
+            fresh_tmp.write_bytes(b"FRESH")
+            _set_old_mtime(fresh_tmp, age_s=10.0)
+
+            orig_probe = self._base_probe(
+                subs=[{"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}}]
+            )
+            stripped_probe = self._base_probe(subs=[])
+            stripped_bytes = b"STRIPPED_MKV_" * 190
+            ffmpeg_calls: list[list[str]] = []
+
+            def fake_run(argv: list[str], _timeout: float):
+                if "ffprobe" in argv[3]:
+                    data = stripped_probe if ".tmp" in argv[-1] else orig_probe
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data), stderr="")
+                ffmpeg_calls.append(argv)
+                if any(".tmp.srt" in tok for tok in argv):
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="broken subtitle track")
+                for fmt, out_container in _extract_ffmpeg_outputs(argv):
+                    out_host = env.media_root / out_container.removeprefix("/data/media/")
+                    if fmt == "matroska":
+                        out_host.write_bytes(stripped_bytes)
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            rc, stats = sc.run_sub_clean(
+                env=env,
+                run_cmd=fake_run,
+                http_json=lambda m, u, h, t: [] if m == "GET" else None,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(stats.stripped_mkvs, 1)
+            self.assertEqual(stats.extracted_srts, 0)
+            self.assertEqual(len(ffmpeg_calls), 2)
+            self.assertEqual(mkv.read_bytes(), stripped_bytes)
+            self.assertFalse(stale_tmp.exists())
+            self.assertTrue(fresh_tmp.exists())
+            pid_leftovers = [
+                p for p in mdir.iterdir() if p.name.startswith(f".homelab-sub-clean.{os.getpid()}.")
+            ]
+            self.assertEqual(pid_leftovers, [])
 
 
 if __name__ == "__main__":
