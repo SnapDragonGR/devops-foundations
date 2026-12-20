@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import html
 import json
 import re
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -16,7 +17,8 @@ from .models import JobAd
 
 JOBTECH_SEARCH_URL = "https://jobsearch.api.jobtechdev.se/search"
 DATA_IT_OCCUPATION_FIELD = "apaJ_2ja_LuF"
-USER_AGENT = "job-hunter-bench/0.1"
+JOBTECH_MAX_WINDOW = 2000
+USER_AGENT = "job-hunter/0.1"
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -109,26 +111,19 @@ def normalize_jobtech_hit(hit: dict[str, Any]) -> JobAd:
     )
 
 
-def fetch_recent_ads(
-    days: int = 14,
-    limit: int = 100,
-    occupation_field: str = DATA_IT_OCCUPATION_FIELD,
-    query: str | None = None,
-    timeout: float = 20.0,
+def _fetch_page(
+    published_after: str,
+    limit: int,
+    offset: int,
+    occupation_field: str,
+    query: str | None,
+    timeout: float,
 ) -> tuple[int, list[JobAd]]:
-    """Fetch recent ads from JobTech Search API and return (total_hits, normalized_ads)."""
-    if limit < 1 or limit > 100:
-        raise ValueError("JobTech API limit must be between 1 and 100")
-
-    published_after = (
-        datetime.now(timezone.utc) - timedelta(days=days)
-    ).strftime("%Y-%m-%dT%H:%M:%S")
-
     params: dict[str, str | int] = {
         "published-after": published_after,
         "sort": "pubdate-desc",
         "limit": limit,
-        "offset": 0,
+        "offset": offset,
     }
     if occupation_field:
         params["occupation-field"] = occupation_field
@@ -153,3 +148,103 @@ def fetch_recent_ads(
     raw_hits = payload.get("hits") if isinstance(payload.get("hits"), list) else []
     ads = [normalize_jobtech_hit(hit) for hit in raw_hits if isinstance(hit, dict)]
     return total_hits, ads
+
+
+def fetch_recent_ads(
+    days: int = 14,
+    limit: int = 100,
+    occupation_field: str = DATA_IT_OCCUPATION_FIELD,
+    query: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, list[JobAd]]:
+    """Fetch recent ads from JobTech Search API and return (total_hits, normalized_ads)."""
+    if limit < 1 or limit > 100:
+        raise ValueError("JobTech API limit must be between 1 and 100")
+
+    published_after = (
+        datetime.now(timezone.utc) - timedelta(days=days)
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+    return _fetch_page(
+        published_after=published_after,
+        limit=limit,
+        offset=0,
+        occupation_field=occupation_field,
+        query=query,
+        timeout=timeout,
+    )
+
+
+def fetch_ads_since(
+    since_utc: datetime,
+    max_ads: int = 500,
+    occupation_field: str = DATA_IT_OCCUPATION_FIELD,
+    query: str | None = None,
+    timeout: float = 20.0,
+    page_delay_s: float = 0.25,
+) -> list[JobAd]:
+    """Paginate JobTech /search since since_utc, honoring the 2000 offset+limit ceiling."""
+    if max_ads < 1:
+        return []
+    if since_utc.tzinfo is None:
+        since_utc = since_utc.replace(tzinfo=timezone.utc)
+    published_after = since_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    collected: list[JobAd] = []
+    seen_ids: set[str] = set()
+    offset = 0
+
+    while len(collected) < max_ads and offset < JOBTECH_MAX_WINDOW:
+        remaining = min(100, max_ads - len(collected), JOBTECH_MAX_WINDOW - offset)
+        if remaining <= 0:
+            break
+        if offset > 0 and page_delay_s > 0:
+            time.sleep(page_delay_s)
+
+        total_hits, page_ads = _fetch_page(
+            published_after=published_after,
+            limit=remaining,
+            offset=offset,
+            occupation_field=occupation_field,
+            query=query,
+            timeout=timeout,
+        )
+        if not page_ads:
+            break
+        for ad in page_ads:
+            if not ad.external_id or ad.external_id in seen_ids:
+                continue
+            seen_ids.add(ad.external_id)
+            collected.append(ad)
+        offset += len(page_ads)
+        if offset >= total_hits or len(page_ads) < remaining:
+            break
+
+    return collected
+
+
+class JobTechAdapter:
+    """SourceAdapter implementation for Arbetsförmedlingen JobTech Search API."""
+
+    name = "jobtech"
+
+    def __init__(
+        self,
+        occupation_field: str = DATA_IT_OCCUPATION_FIELD,
+        query: str | None = None,
+        timeout: float = 20.0,
+        page_delay_s: float = 0.25,
+    ) -> None:
+        self.occupation_field = occupation_field
+        self.query = query
+        self.timeout = timeout
+        self.page_delay_s = page_delay_s
+
+    def fetch_since(self, since_utc: datetime, max_ads: int = 500) -> list[JobAd]:
+        return fetch_ads_since(
+            since_utc=since_utc,
+            max_ads=max_ads,
+            occupation_field=self.occupation_field,
+            query=self.query,
+            timeout=self.timeout,
+            page_delay_s=self.page_delay_s,
+        )

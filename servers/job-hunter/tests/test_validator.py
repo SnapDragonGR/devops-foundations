@@ -16,7 +16,8 @@ import urllib.error
 import yaml
 
 from jobhunter.llm_client import LLMOfflineError, OpenAICompatClient
-from jobhunter.models import JobAd, LLMResponse
+from jobhunter.models import FilterResult, JobAd, LLMResponse
+from jobhunter.prompts import build_stage1_messages, build_stage2_messages
 from jobhunter.validator import find_markdown_tokens, validate_stage1, validate_stage2
 
 
@@ -281,6 +282,95 @@ class TestOpenAICompatClient(unittest.TestCase):
             with self.assertRaises(LLMOfflineError):
                 client.probe(timeout=3.0)
 
+    def test_enable_thinking_false_fallback_and_reasoning_chars(self):
+        client = OpenAICompatClient(base_url="http://127.0.0.1:8080/v1")
+        seen_bodies: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    hdrs=None,
+                    fp=io.BytesIO(b'{"error":"unknown field chat_template_kwargs"}'),
+                )
+            return _FakeResp(
+                {
+                    "model": "qwen-test",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"ok": true}',
+                                "reasoning_content": "hidden chain of thought",
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            resp = client.chat_json(
+                [{"role": "user", "content": "hi"}],
+                model="qwen-test",
+                enable_thinking=False,
+            )
+
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertEqual(seen_bodies[0].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertNotIn("chat_template_kwargs", seen_bodies[1])
+        self.assertTrue(resp.used_response_format)
+        self.assertEqual(resp.reasoning_chars, len("hidden chain of thought"))
+
+    def test_prompts_enforce_english_stage1_and_swedish_diacritics(self):
+        baseline = _load_baseline()
+        ad = JobAd(
+            source="jobtech",
+            external_id="555",
+            headline="Junior Drifttekniker",
+            employer="Exempel AB",
+            description="Linux och Docker.",
+            municipality="Växjö",
+        )
+        filt = FilterResult(
+            accepted=True,
+            reject_reason=None,
+            matched_keywords=["linux", "docker"],
+            ad_language_guess="sv",
+            location_city="Växjö",
+            location_tier="priority",
+            work_mode="onsite_or_unspecified",
+            fluent_swedish_flag=False,
+            b_license_required=False,
+        )
+        s1_sys = build_stage1_messages(ad, filt, baseline)[0]["content"]
+        self.assertIn("ENGLISH even when the job ad is in Swedish", s1_sys)
+        self.assertIn("MAXIMUM 3 items", s1_sys)
+
+        s2_msgs = build_stage2_messages(ad, baseline, "sv", _valid_stage1_dict("sv", 8))
+        s2_sys = s2_msgs[0]["content"]
+        s2_user = s2_msgs[1]["content"]
+        self.assertIn("å, ä, ö", s2_sys)
+        self.assertIn("Swenglish", s2_sys)
+        self.assertIn("Driftar en headless Debian 13-server", s2_user)
+        self.assertNotIn("Operates a headless Debian 13 server", s2_user)
+
 
 class TestBenchQwenEndToEnd(unittest.TestCase):
     def test_mocked_benchmark_writes_artifacts_and_handles_mid_batch_offline(self):
@@ -337,6 +427,7 @@ class TestBenchQwenEndToEnd(unittest.TestCase):
                 filter_only=False,
                 stage1_only=False,
                 min_stage2_score=0,
+                thinking="default",
                 read_timeout=180.0,
             )
 

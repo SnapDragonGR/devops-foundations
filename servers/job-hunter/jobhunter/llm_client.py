@@ -46,6 +46,30 @@ def _is_response_format_error(status: int, body: str) -> bool:
     )
 
 
+def _is_thinking_kwarg_error(status: int, body: str) -> bool:
+    if status not in (400, 422):
+        return False
+    low = body.lower()
+    return any(
+        tok in low
+        for tok in (
+            "chat_template_kwargs",
+            "enable_thinking",
+            "extra_forbidden",
+            "unknown",
+            "unexpected",
+        )
+    )
+
+
+def _extract_http_status(msg: str) -> int:
+    if msg.startswith("Chat HTTP "):
+        parts = msg.split(":", 1)[0].split()
+        if len(parts) >= 3 and parts[2].isdigit():
+            return int(parts[2])
+    return 0
+
+
 class OpenAICompatClient:
     """Minimal zero-dependency client for /v1/models and /v1/chat/completions."""
 
@@ -72,7 +96,10 @@ class OpenAICompatClient:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+            finally:
+                exc.close()
             raise LLMHTTPError(f"Probe HTTP {exc.code} from {url}: {body}") from exc
         except (
             urllib.error.URLError,
@@ -114,7 +141,10 @@ class OpenAICompatClient:
             with urllib.request.urlopen(req, timeout=read_timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             raise LLMHTTPError(
                 f"Chat HTTP {exc.code}: {err_body[:500]}"
             ) from exc
@@ -139,6 +169,7 @@ class OpenAICompatClient:
         max_tokens: int = 2048,
         temperature: float = 0.2,
         read_timeout: float = 180.0,
+        enable_thinking: bool | None = None,
     ) -> LLMResponse:
         """Call /v1/chat/completions preferring response_format=json_object."""
         used_response_format = True
@@ -149,33 +180,43 @@ class OpenAICompatClient:
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if enable_thinking is False:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         t0 = time.monotonic()
-        try:
-            resp_json = self._post_chat(payload, read_timeout=read_timeout)
-        except LLMHTTPError as exc:
-            # Parse status code back out cleanly by inspecting message prefix.
-            msg = str(exc)
-            status = 0
-            if msg.startswith("Chat HTTP "):
-                parts = msg.split(":", 1)[0].split()
-                if len(parts) >= 3 and parts[2].isdigit():
-                    status = int(parts[2])
-            if not _is_response_format_error(status, msg):
+        resp_json: dict[str, Any] | None = None
+        for _attempt in range(3):
+            try:
+                resp_json = self._post_chat(payload, read_timeout=read_timeout)
+                break
+            except LLMHTTPError as exc:
+                msg = str(exc)
+                status = _extract_http_status(msg)
+                if "chat_template_kwargs" in payload and _is_thinking_kwarg_error(status, msg):
+                    payload.pop("chat_template_kwargs", None)
+                    continue
+                if "response_format" in payload and _is_response_format_error(status, msg):
+                    used_response_format = False
+                    payload.pop("response_format", None)
+                    continue
                 raise
-            used_response_format = False
-            payload.pop("response_format", None)
-            resp_json = self._post_chat(payload, read_timeout=read_timeout)
+
+        if resp_json is None:
+            raise LLMHTTPError("Chat request failed after fallback attempts")
 
         latency = round(time.monotonic() - t0, 3)
 
         choices = resp_json.get("choices") or []
         content = ""
+        reasoning_chars = 0
         if choices and isinstance(choices[0], dict):
             message = choices[0].get("message") or {}
             raw_content = message.get("content")
             if isinstance(raw_content, str):
                 content = raw_content
+            raw_reasoning = message.get("reasoning_content")
+            if isinstance(raw_reasoning, str):
+                reasoning_chars = len(raw_reasoning)
 
         usage = resp_json.get("usage") if isinstance(resp_json.get("usage"), dict) else {}
         prompt_tokens = usage.get("prompt_tokens")
@@ -190,4 +231,5 @@ class OpenAICompatClient:
                 int(completion_tokens) if isinstance(completion_tokens, int) else None
             ),
             used_response_format=used_response_format,
+            reasoning_chars=reasoning_chars,
         )

@@ -46,6 +46,7 @@ class LLMResponse:
     prompt_tokens: int | None
     completion_tokens: int | None
     used_response_format: bool
+    reasoning_chars: int = 0
 
 
 @dataclass

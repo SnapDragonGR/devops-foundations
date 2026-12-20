@@ -193,6 +193,7 @@ def _attempt_record(resp: LLMResponse, val: ValidationResult) -> dict[str, Any]:
         "had_think_tags": val.had_think_tags,
         "had_code_fence": val.had_code_fence,
         "clean_json": val.clean_json,
+        "reasoning_chars": resp.reasoning_chars,
         "raw_preview": resp.content[:500] if not val.ok else "",
     }
 
@@ -204,6 +205,7 @@ def run_stage_with_repair(
     validator_fn: Any,
     max_tokens: int,
     read_timeout: float,
+    enable_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """Run one LLM stage with up to 1 automatic validation-repair retry."""
     resp1 = client.chat_json(
@@ -212,6 +214,7 @@ def run_stage_with_repair(
         max_tokens=max_tokens,
         temperature=0.2,
         read_timeout=read_timeout,
+        enable_thinking=enable_thinking,
     )
     val1: ValidationResult = validator_fn(resp1.content)
     attempts = [_attempt_record(resp1, val1)]
@@ -225,6 +228,7 @@ def run_stage_with_repair(
             max_tokens=max_tokens,
             temperature=0.1,
             read_timeout=read_timeout,
+            enable_thinking=enable_thinking,
         )
         val2: ValidationResult = validator_fn(resp2.content)
         attempts.append(_attempt_record(resp2, val2))
@@ -269,6 +273,7 @@ def _stage_stats(records: list[dict[str, Any]], stage_key: str) -> dict[str, Any
     all_attempts = [a for s in stages for a in s.get("attempts") or []]
     latencies = [a["latency_s"] for a in all_attempts]
     think_hits = sum(1 for a in all_attempts if a.get("had_think_tags"))
+    reasoning_hits = sum(1 for a in all_attempts if (a.get("reasoning_chars") or 0) > 0)
     fence_hits = sum(1 for a in all_attempts if a.get("had_code_fence"))
     no_rf = sum(1 for a in all_attempts if not a.get("used_response_format", True))
     err_counter: Counter[str] = Counter()
@@ -284,6 +289,7 @@ def _stage_stats(records: list[dict[str, Any]], stage_key: str) -> dict[str, Any
         "avg_latency_s": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
         "max_latency_s": round(max(latencies), 2) if latencies else 0.0,
         "think_hits": think_hits,
+        "reasoning_hits": reasoning_hits,
         "fence_hits": fence_hits,
         "rf_fallbacks": no_rf,
         "top_errors": err_counter.most_common(6),
@@ -303,6 +309,7 @@ def _print_scorecard(records: list[dict[str, Any]], interrupted: bool) -> None:
             f"final {st['final_ok']}/{st['ran']}, "
             f"avg {st['avg_latency_s']}s, max {st['max_latency_s']}s, "
             f"think {st['think_hits']}/{st['attempts']}, "
+            f"hidden-reason {st['reasoning_hits']}/{st['attempts']}, "
             f"fence {st['fence_hits']}/{st['attempts']}, "
             f"rf-fallback {st['rf_fallbacks']}/{st['attempts']}"
         )
@@ -474,14 +481,17 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 "stage2": None,
             }
             try:
+                s1_think = False if args.thinking in ("off", "stage2-only") else None
+                s2_think = False if args.thinking == "off" else None
                 s1_msgs = build_stage1_messages(ad, filt, baseline)
                 s1 = run_stage_with_repair(
                     client=client,
                     model=model,
                     messages=s1_msgs,
                     validator_fn=lambda raw: validate_stage1(raw, baseline),
-                    max_tokens=1024,
+                    max_tokens=1536,
                     read_timeout=args.read_timeout,
+                    enable_thinking=s1_think,
                 )
                 rec["stage1"] = s1
                 status1 = "OK" if s1["final_ok"] else "FAIL"
@@ -506,8 +516,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
                         validator_fn=lambda raw, lang=target_lang: validate_stage2(
                             raw, baseline, lang
                         ),
-                        max_tokens=2048,
+                        max_tokens=2048 if s2_think is False else 4096,
                         read_timeout=args.read_timeout,
+                        enable_thinking=s2_think,
                     )
                     rec["stage2"] = s2
                     status2 = "OK" if s2["final_ok"] else "FAIL"
@@ -593,6 +604,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Minimum Stage 1 score required to run Stage 2 (default: 0 = test all)",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=("default", "off", "stage2-only"),
+        default="off",
+        help="Control chat_template_kwargs.enable_thinking (default: off)",
     )
     parser.add_argument(
         "--read-timeout",

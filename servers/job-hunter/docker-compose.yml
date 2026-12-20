@@ -1,0 +1,41 @@
+name: job-hunter
+
+services:
+  job-hunter:
+    build: .
+    image: job-hunter:local
+    container_name: job-hunter
+    env_file:
+      - ${JOBHUNTER_ENV_FILE:-/etc/homelab/jobhunter.env}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+    volumes:
+      - ${JOBHUNTER_DATA_HOST_DIR:-/var/lib/job-hunter}:/data
+    networks:
+      - jobhunter_net
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import os, sys, time; p='/tmp/bot-healthy'; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 120 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+networks:
+  jobhunter_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.enable_ipv6: "false"

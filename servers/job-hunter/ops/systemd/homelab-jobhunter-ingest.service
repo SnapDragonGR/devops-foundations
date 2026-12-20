@@ -1,0 +1,11 @@
+[Unit]
+Description=Job-hunter incremental JobTech ingest and deterministic pre-filter
+After=docker.service network-online.target
+Wants=network-online.target
+OnFailure=homelab-notify-failure@%n.service
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/docker compose -f /home/gleb/devops-foundations/servers/job-hunter/docker-compose.yml run --rm --no-deps -T job-hunter python3 -m jobhunter ingest
+SuccessExitStatus=75

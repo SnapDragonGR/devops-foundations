@@ -47,7 +47,26 @@ _SENIOR_TITLE_PATTERNS: list[re.Pattern[str]] = [
     ),
 ]
 
-CORE_INFRA_KEYWORDS: tuple[str, ...] = (
+# Title-only non-infra role exclusions (applied ONLY when no core infra keyword is in the title).
+_NON_INFRA_TITLE_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(
+        r"(?<![a-zåäö0-9])("
+        r"fullstack|full-stack|full\s+stack|fullstackutvecklare|"
+        r"frontend|front-end|front\s+end|frontendutvecklare|"
+        r"backendutvecklare|apputvecklare|"
+        r"embedded|firmware|inbyggda\s+system|"
+        r"ios|android|mobile|mobilutvecklare|"
+        r"data\s+scientist|ml\s+engineer|machine\s+learning|"
+        r"bi-?utvecklare|sap|salesforce|erp|crm|"
+        r"scrum\s+master|product\s+owner|produktägare|"
+        r"testledare|säljare|account\s+executive|account\s+manager"
+        r")(?![a-zåäö0-9])",
+        re.IGNORECASE,
+    ),
+]
+
+# High-signal infra/ops keywords: 1 match anywhere in headline or description accepts the ad.
+SPECIFIC_INFRA_KEYWORDS: tuple[str, ...] = (
     "linux",
     "docker",
     "ansible",
@@ -55,15 +74,9 @@ CORE_INFRA_KEYWORDS: tuple[str, ...] = (
     "terraform",
     "kubernetes",
     "noc",
-    "network",
-    "nätverk",
     "systemadministratör",
     "sysadmin",
-    "infrastructure",
-    "infrastruktur",
     "devops",
-    "cloud",
-    "moln",
     "drifttekniker",
     "systemtekniker",
     "nätverkstekniker",
@@ -72,12 +85,25 @@ CORE_INFRA_KEYWORDS: tuple[str, ...] = (
     "servicedesk",
     "service desk",
     "it-drift",
-    "operations",
     "datacenter",
     "data center",
+)
+
+# Broad keywords that often appear in unrelated ads (e.g. "vårt nätverk av konsulter"):
+# require >= 2 broad matches, OR 1 match directly in the headline.
+BROAD_INFRA_KEYWORDS: tuple[str, ...] = (
+    "network",
+    "nätverk",
+    "infrastructure",
+    "infrastruktur",
+    "cloud",
+    "moln",
+    "operations",
     "platform",
     "plattform",
 )
+
+CORE_INFRA_KEYWORDS: tuple[str, ...] = SPECIFIC_INFRA_KEYWORDS + BROAD_INFRA_KEYWORDS
 
 EARLY_CAREER_KEYWORDS: tuple[str, ...] = (
     "junior",
@@ -92,15 +118,22 @@ def _compile_keyword(keyword: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![a-zåäö0-9]){escaped}(?![a-zåäö0-9])", re.IGNORECASE)
 
 
-_CORE_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (kw, _compile_keyword(kw)) for kw in CORE_INFRA_KEYWORDS
+_SPECIFIC_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (kw, _compile_keyword(kw)) for kw in SPECIFIC_INFRA_KEYWORDS
 ]
+_BROAD_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (kw, _compile_keyword(kw)) for kw in BROAD_INFRA_KEYWORDS
+]
+_CORE_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = (
+    _SPECIFIC_KEYWORD_PATTERNS + _BROAD_KEYWORD_PATTERNS
+)
 _EARLY_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (kw, _compile_keyword(kw)) for kw in EARLY_CAREER_KEYWORDS
 ]
 
 _REMOTE_RE = re.compile(
-    r"\b(?:remote|100%\s*distans|helt\s+på\s+distans|distansarbete)\b",
+    r"\b(?:fully\s+remote|100%\s*remote|remote\s+work|remote\s+(?:position|role|job)|"
+    r"work\s+from\s+home|100%\s*distans|helt\s+på\s+distans|distansarbete)\b",
     re.IGNORECASE,
 )
 _HYBRID_RE = re.compile(
@@ -213,12 +246,29 @@ def prefilter_ad(ad: JobAd) -> FilterResult:
             matched_str = _normalize_whitespace(m.group(1)).lower()
             return _reject(f"senior_title:{matched_str}")
 
-    # 3. Positive keyword match (>= 1 core infra/ops term required).
-    core_matches = [kw for kw, pat in _CORE_KEYWORD_PATTERNS if pat.search(full_text)]
-    early_matches = [kw for kw, pat in _EARLY_KEYWORD_PATTERNS if pat.search(full_text)]
-    all_matches = core_matches + early_matches
+    # 2b. Non-infra role exclusion STRICTLY on headline, only if title lacks any core infra keyword.
+    title_has_core_infra = any(pat.search(norm_title) for _kw, pat in _CORE_KEYWORD_PATTERNS)
+    if not title_has_core_infra:
+        for pattern in _NON_INFRA_TITLE_PATTERNS:
+            m = pattern.search(norm_title)
+            if m:
+                matched_str = _normalize_whitespace(m.group(1)).lower()
+                return _reject(f"non_infra_title:{matched_str}")
 
-    if not core_matches:
+    # 3. Positive keyword match:
+    #    >= 1 specific infra term, OR >= 2 broad terms, OR 1 broad term in headline.
+    specific_matches = [kw for kw, pat in _SPECIFIC_KEYWORD_PATTERNS if pat.search(full_text)]
+    broad_matches = [kw for kw, pat in _BROAD_KEYWORD_PATTERNS if pat.search(full_text)]
+    broad_in_title = any(pat.search(norm_title) for _kw, pat in _BROAD_KEYWORD_PATTERNS)
+    early_matches = [kw for kw, pat in _EARLY_KEYWORD_PATTERNS if pat.search(full_text)]
+    all_matches = specific_matches + broad_matches + early_matches
+
+    accepted_positive = (
+        len(specific_matches) >= 1
+        or len(broad_matches) >= 2
+        or (len(broad_matches) == 1 and broad_in_title)
+    )
+    if not accepted_positive:
         return _reject("no_positive_keyword", matched=all_matches)
 
     return FilterResult(

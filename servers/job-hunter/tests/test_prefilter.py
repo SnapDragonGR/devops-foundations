@@ -88,8 +88,92 @@ class TestPrefilterSeniority(unittest.TestCase):
         self.assertTrue(res.accepted)
         self.assertIsNone(res.reject_reason)
 
+    def test_non_infra_titles_rejected_unless_title_has_core_infra_keyword(self):
+        rejected_cases = [
+            (
+                "Systemutvecklare (fullstack) till Kungliga biblioteket",
+                "Linux, infrastruktur och DevOps är meriterande.",
+            ),
+            (
+                "Embedded Software Developer – IoT",
+                "C/C++, firmware, Linux och nätverk.",
+            ),
+        ]
+        for title, body in rejected_cases:
+            with self.subTest(title=title):
+                res = prefilter_ad(_make_ad(headline=title, description=body))
+                self.assertFalse(res.accepted)
+                self.assertIsNotNone(res.reject_reason)
+                self.assertTrue(res.reject_reason.startswith("non_infra_title:"))
+
+        hybrid_ok = prefilter_ad(
+            _make_ad(
+                headline="Embedded Linux Platform Engineer",
+                description="Build Debian images and automation pipelines.",
+            )
+        )
+        self.assertTrue(hybrid_ok.accepted)
+        self.assertIsNone(hybrid_ok.reject_reason)
+
+        sv_fullstack = prefilter_ad(
+            _make_ad(
+                headline="Fullstackutvecklare",
+                description="TypeScript, React, Linux och Docker.",
+            )
+        )
+        self.assertFalse(sv_fullstack.accepted)
+        self.assertTrue((sv_fullstack.reject_reason or "").startswith("non_infra_title:"))
+
+    def test_single_broad_body_keyword_rejected_but_two_or_title_accept(self):
+        pool = prefilter_ad(
+            _make_ad(
+                headline="Pooltekniker - Växjö",
+                description="Du blir en del av vårt nätverk av kunniga kollegor inom poolservice.",
+            )
+        )
+        self.assertFalse(pool.accepted)
+        self.assertEqual(pool.reject_reason, "no_positive_keyword")
+
+        dotnet = prefilter_ad(
+            _make_ad(
+                headline="AI-driven Systemutvecklare inom .NET/C#",
+                description="Bygg affärssystem ovanpå befintlig infrastruktur i SQL Server.",
+            )
+        )
+        self.assertFalse(dotnet.accepted)
+        self.assertEqual(dotnet.reject_reason, "no_positive_keyword")
+
+        ops_title = prefilter_ad(
+            _make_ad(
+                headline="Operations Center Analyst",
+                description="24/7 monitoring and incident triage.",
+            )
+        )
+        self.assertTrue(ops_title.accepted)
+
+        two_broad = prefilter_ad(
+            _make_ad(
+                headline="IT Associate",
+                description="Work with cloud and network fundamentals in our team.",
+            )
+        )
+        self.assertTrue(two_broad.accepted)
+
 
 class TestPrefilterKeywordsAndTags(unittest.TestCase):
+    def test_bare_remote_access_or_support_does_not_tag_work_mode_remote(self):
+        ad = _make_ad(
+            headline="IT & networking technician",
+            description=(
+                "Perform remote troubleshooting and remote access support at our Gothenburg office. "
+                "NOC and network operations duties."
+            ),
+            municipality="Göteborg",
+            region="Västra Götalands län",
+        )
+        res = prefilter_ad(ad)
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.work_mode, "onsite_or_unspecified")
     def test_positive_ops_and_datacenter_keywords_pass(self):
         cases = [
             ("Data Center Technician", "Maintain server racks and hardware."),
@@ -106,7 +190,7 @@ class TestPrefilterKeywordsAndTags(unittest.TestCase):
 
     def test_early_career_word_without_core_infra_rejected(self):
         ad = _make_ad(
-            headline="Junior Frontend Developer",
+            headline="Junior Software Developer",
             description="React, TypeScript, CSS and Figma experience.",
         )
         res = prefilter_ad(ad)
