@@ -2,7 +2,8 @@
 Description=Run job-hunter ingest twice daily
 
 [Timer]
-OnCalendar=*-*-* 08:15,18:15:00
+OnCalendar=*-*-* 08:15:00
+OnCalendar=*-*-* 18:15:00
 RandomizedDelaySec=10min
 Persistent=true
 
