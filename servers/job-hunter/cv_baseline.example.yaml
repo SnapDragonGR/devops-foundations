@@ -1,0 +1,147 @@
+# Copy to cv_baseline.yaml (gitignored) and replace placeholder contact/experience lines.
+# Never commit cv_baseline.yaml or any personal contact details.
+
+candidate:
+  full_name: "Your Full Name"
+  email: "candidate@example.com"
+  phone: "+46 70 000 00 00"
+  location_en: "Sweden (open to relocation nationwide)"
+  location_sv: "Sverige (öppen för flytt inom hela landet)"
+  github: "https://github.com/example"
+  linkedin: "https://linkedin.com/in/example"
+
+work_authorization:
+  en: "EU Long-Term Resident (Varaktigt bosatt i Sverige — no work permit sponsorship required)"
+  sv: "Varaktigt bosatt i EU/Sverige (inget arbetstillstånd krävs)"
+
+driving_license:
+  has_b_license: true
+  en: "B (Swedish/EU)"
+  sv: "B-körkort"
+
+languages:
+  - name_en: "English"
+    name_sv: "Engelska"
+    level_en: "Fluent (working language)"
+    level_sv: "Flytande (arbetsspråk)"
+  - name_en: "Swedish"
+    name_sv: "Svenska"
+    level_en: "Basic (actively improving)"
+    level_sv: "Grundläggande (aktivt under utveckling)"
+
+honesty_rules:
+  expected_graduation_en: "Expected May 2027"
+  expected_graduation_sv: "Förväntad examen maj 2027"
+  swedish_level: "basic"
+  no_fabricated_production_experience: true
+  notes_for_scorer:
+    - "Candidate has EU Long-Term Resident status (Varaktigt bosatt) — do NOT flag visa or work permit sponsorship as a blocker."
+    - "Candidate holds a B driving license (B-körkort) — treat driving license requirements as met, NOT a blocker."
+    - "Candidate graduates in May 2027 — early-career, junior, trainee, part-time, and Spring/Summer 2027 graduate roles fit well."
+    - "Swedish proficiency is basic and actively improving; fluent Swedish requirements are a real gap/risk worth flagging."
+    - "Only Swedish citizenship (svenskt medborgarskap) or security clearance (säkerhetsklass / säkerhetsskydd / krigsplacering) are hard legal blockers."
+
+# Case-insensitive regexes checked across all LLM-generated prose.
+ban_phrases:
+  - '(?i)\b(?:flytande|obehindrat)\s+(?:i\s+|på\s+)?svenska\b'
+  - '(?i)\bsvenska\s+i\s+tal\s+och\s+skrift\b'
+  - '(?i)\bfluent\s+(?:in\s+)?swedish\b'
+  - '(?i)\bnative\s+swedish\b'
+  - '(?i)\b\d+\+?\s*(?:years?|yrs?|år)\s+(?:of\s+)?(?:production|commercial|professional|enterprise)\s+experience\b'
+  - '(?i)\b\d+\+?\s*års\s+(?:yrkes|produktions|kommersiell)\s*erfarenhet\b'
+  - '(?i)\bsenior\s+(?:engineer|devops|sysadmin|administrator|architect|developer)\b'
+  - '(?i)\bsvensk(?:t)?\s+medborgar'
+  - '(?i)\bswedish\s+citizen(?:ship)?\b'
+
+# Verified skills ONLY. The Stage 2 validator rejects any selected_skill not listed here.
+# Keep Terraform and Kubernetes OUT of allowed_skills until you have actually built those labs!
+allowed_skills:
+  - "Linux (Debian, Fedora)"
+  - "Bash"
+  - "Python"
+  - "Docker"
+  - "Docker Compose"
+  - "Ansible"
+  - "systemd"
+  - "firewalld"
+  - "WireGuard"
+  - "Tailscale"
+  - "SSH"
+  - "Git"
+  - "SQLite"
+  - "Restic"
+  - "Nginx"
+  - "DNS / Pi-hole"
+  - "TCP/IP Networking"
+
+# Search/filter keywords NOT yet verified in allowed_skills.
+# Hard error if claimed in cv_summary or tailored_bullets; warning in cover_letter_paragraphs.
+unheld_tech_watch:
+  - "Terraform"
+  - "Kubernetes"
+  - "k8s"
+  - "AWS"
+  - "Azure"
+  - "GCP"
+
+education:
+  - id: "edu_lnu"
+    institution: "Linnaeus University"
+    program_en: "B.Sc. in Computer Science / Software Technology (replace with exact degree)"
+    program_sv: "Kandidatexamen i datavetenskap / mjukvaruteknik (ersätt med exakt program)"
+    period_en: "Expected May 2027"
+    period_sv: "Förväntad examen maj 2027"
+    gpa: "3.47/5.0"
+  - id: "edu_ib"
+    institution: "International Baccalaureate (IB)"
+    program_en: "IB Diploma"
+    program_sv: "IB Diploma"
+    period_en: "Completed"
+    period_sv: "Avslutad"
+
+experience:
+  - id: "exp_neocortex"
+    employer: "Neocortex AB"
+    title_en: "Replace with exact role title"
+    title_sv: "Ersätt med exakt rolltitel"
+    period_en: "Replace with start–end dates"
+    period_sv: "Ersätt med start–slutdatum"
+    facts:
+      - fact_id: "exp_neocortex_1"
+        text_en: "Supported Linux/IT systems and documented troubleshooting steps (replace with verified Neocortex AB responsibility)."
+        text_sv: "Stöttade Linux- och IT-system samt dokumenterade felsökning (ersätt med verifierat ansvar hos Neocortex AB)."
+      - fact_id: "exp_neocortex_2"
+        text_en: "Collaborated with engineering colleagues on testing, configuration, and day-to-day operational tasks (replace with verified fact)."
+        text_sv: "Samarbetade med kollegor kring testning, konfiguration och dagliga driftuppgifter (ersätt med verifierad fakta)."
+
+projects:
+  - id: "proj_mcpc"
+    name_en: "Self-Hosted Debian 13 Server & Automated Operations"
+    name_sv: "Egen driftad Debian 13-server och automatiserad drift"
+    period_en: "Ongoing homelab"
+    period_sv: "Pågående hemmalabb"
+    facts:
+      - fact_id: "proj_mcpc_1"
+        text_en: "Operates a headless Debian 13 server running 15+ Docker Compose services with isolated bridge networks, firewalld hardening, and disabled container IPv6."
+        text_sv: "Driftar en headless Debian 13-server med 15+ Docker Compose-tjänster, isolerade bryggnätverk, firewalld-härdning och avstängd IPv6 i containrar."
+      - fact_id: "proj_mcpc_2"
+        text_en: "Built automated nightly Restic backups with consistent SQLite .backup staging, systemd timers, retention policies, and off-host pull verification."
+        text_sv: "Byggde automatiserade nattliga Restic-backuper med säkra SQLite-kopior, systemd-timers, retentionsregler och extern verifiering."
+      - fact_id: "proj_mcpc_3"
+        text_en: "Implemented weekly unattended patching with pre-update snapshots, automated smoke tests, rollback tooling, and Telegram failure alerting."
+        text_sv: "Implementerade veckovis uppdatering med snapshots före ändring, automatiska smoke-tester, rollback-verktyg och Telegram-larm vid fel."
+      - fact_id: "proj_mcpc_4"
+        text_en: "Configured least-privilege SSH gates, WireGuard VPN kill-switch routing, Tailscale private remote access, and fail2ban log monitoring."
+        text_sv: "Konfigurerade SSH-access med minsta behörighet, WireGuard VPN-kill-switch, Tailscale för privat fjärråtkomst och fail2ban-övervakning."
+  - id: "proj_linux"
+    name_en: "Linux Automation & Ansible Configuration Lab"
+    name_sv: "Linux-automatisering och Ansible-labb"
+    period_en: "Personal learning repo"
+    period_sv: "Eget lärandeprojekt"
+    facts:
+      - fact_id: "proj_linux_1"
+        text_en: "Wrote defensive Bash and Python tooling for log inspection, service health checks, backup archiving, and safe batch file processing."
+        text_sv: "Skrev defensiva Bash- och Python-verktyg för logginspektion, hälsokontroller av tjänster, backup-arkivering och säker filhantering."
+      - fact_id: "proj_linux_2"
+        text_en: "Authored an Ansible hardening playbook covering SSH defaults, firewall rules, and repeatable Debian host baseline setup."
+        text_sv: "Skrev en Ansible-playbook för härdning av SSH-inställningar, brandväggsregler och repeterbar grundkonfiguration av Debian."

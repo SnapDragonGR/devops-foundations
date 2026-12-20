@@ -1,0 +1,12 @@
+cv_baseline.yaml
+.env
+.env.*
+!.env.example
+bench_out/
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.pdf
+__pycache__/
+*.py[cod]
