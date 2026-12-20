@@ -8,9 +8,12 @@ Secrets are NOT in this repo. They are in `/etc/homelab/` on the server (mode 60
 ## What runs when
 
 - Every night 04:30 (server): `homelab-backup --nightly`. Settings, databases and the
-  Minecraft world go into the vault at `/srv/media/data/backups/restic`.
+  Minecraft world go into the vault at `/srv/media/data/backups/restic`. Retention keeps
+  at most 3 rolling snapshots each for `config` and `minecraft` (latest + ~1 week + ~1 month),
+  plus 1 latest `pre-update` and 1 latest `pre-change` (pruned Sundays, or immediately via
+  `sudo homelab-backup --tidy`).
 - Every 4 hours while logged in (PC): `mcpc-pull` copies the vault to
-  `/mnt/archive/mcpc-backups/restic` through a read-only login.
+  `/mnt/archive/mcpc-backups/restic` through a read-only login with the same compact retention.
 - Monthly (PC): `mcpc-restore-test` proves that the copy can be restored.
 - Thursday 02:00 (server): `homelab-update`. Snapshot, Debian updates, new container
   images, health check, rollback if something broke, reboot if needed.
@@ -21,6 +24,7 @@ Secrets are NOT in this repo. They are in `/etc/homelab/` on the server (mode 60
 ## Useful commands (server)
 
     sudo homelab-status                      # last backup, last update, snapshots, quarantine
+    sudo homelab-backup --tidy               # prune old/legacy snapshots now (no new backup)
     sudo homelab-smoke-test                  # the health check
     sudo homelab-update --dry-run            # show what the update would do
     sudo homelab-sub-clean --dry-run         # preview subtitle extraction/strip/sidecar cleanup
@@ -89,7 +93,7 @@ For desktop-driven development (`gleb-fedora`), a dedicated read-only SSH key le
 
 - **Canonical desktop wrapper:** `servers/home-server/ops/pc/mcpc-ctl` (installed to `~/.local/bin/mcpc-ctl` on `gleb-fedora`) acts as a thin transport wrapper with safe character/length checks and automatic `b64:` encoding for media paths; `homelab-agent-ssh-gate` on MCPC is the single authoritative command allowlist.
 - **Fail-closed diagnostic views:** `homelab-agent-diag` (`/usr/local/bin/homelab-agent-diag`) provides allowlist-projected, strictly scrubbed JSON views across Recyclarr, Radarr/Sonarr, Bazarr, Seerr, Jellyfin (`encoding.xml` & transcode log summaries), `ffprobe` media probing (`/srv/media/data/media` -> `/data/media`), Prowlarr indexers, Gluetun/qBittorrent VPN state, and container runtime metadata, backed by a 3-layer secret tripwire (`DOMAIN`, `EMAIL`, Tailscale/public IPs, and exact credential substrings).
-- **Human-run deploy helper (`sudo homelab-deploy`):** Routine live updates on MCPC run via `sudo homelab-deploy` (`ops`, `compose <service...>`, `restart <service>`) with `--dry-run`, `--allow-dirty`, `--allow-mc`, `--apply-ssh`, and `--full-smoke`. It enforces Step 0 live `homelab-backup`, script/visudo/compose validation, Gluetun + 3 VPN dependent recreate coupling (with 240s port-forward sync polling), `fail2ban` restart coupling on `swag`/`jellyfin`, and post-change `homelab-smoke-test`. (`/etc/homelab-agent/AGENTS.md` is never touched, and `/etc/ssh/sshd_config.d/` is only modified/reloaded with explicit `--apply-ssh` + `sshd -t` auto-revert.)
+- **Human-run deploy helper (`sudo homelab-deploy`):** Routine live updates on MCPC run via `sudo homelab-deploy` (`ops`, `compose <service...>`, `restart <service>`) with `--dry-run`, `--allow-dirty`, `--allow-mc`, `--apply-ssh`, `--full-smoke`, `--no-backup`, and `--with-backup`. `ops`/`compose` take at most one shared `pre-change` snapshot (auto-skipped if a settings snapshot is <60m old), and simple `restart` skips backups unless `--with-backup` is passed. It also enforces script/visudo/compose validation, Gluetun + 3 VPN dependent recreate coupling (with 240s port-forward sync polling), `fail2ban` restart coupling on `swag`/`jellyfin`, and post-change `homelab-smoke-test`. (`/etc/homelab-agent/AGENTS.md` is never touched, and `/etc/ssh/sshd_config.d/` is only modified/reloaded with explicit `--apply-ssh` + `sshd -t` auto-revert.)
 - **Install gate & helper scripts:**
   ```bash
   sudo ~/devops-foundations/servers/home-server/ops/bin/homelab-deploy ops

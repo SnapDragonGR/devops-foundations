@@ -5,6 +5,8 @@
 #   homelab-backup --nightly         settings + Minecraft world, then tidy old snapshots
 #                                    and spot-check the vault
 #   homelab-backup --minecraft-only  only the Minecraft world, tag "minecraft"
+#   homelab-backup --tidy            apply retention policy, drop legacy one-off
+#                                    tags older than 1h, and prune (no new backup)
 #   homelab-backup --tag NAME        settings only, with another tag
 #                                    (the update job will use "pre-update")
 #
@@ -30,6 +32,7 @@ readonly MC_SERVICE=mc
 
 TAG=config
 NIGHTLY=0
+TIDY_ONLY=0
 DO_CONFIG=1
 DO_MINECRAFT=0
 STAGE="starting"
@@ -50,6 +53,11 @@ while [ $# -gt 0 ]; do
         --minecraft-only)
             DO_CONFIG=0
             DO_MINECRAFT=1
+            ;;
+        --tidy)
+            TIDY_ONLY=1
+            DO_CONFIG=0
+            DO_MINECRAFT=0
             ;;
         --tag)
             if [ $# -lt 2 ]; then
@@ -73,6 +81,14 @@ if ! [[ "$TAG" =~ ^[a-z0-9-]+$ ]]; then
 fi
 if [ "$DO_CONFIG" -eq 0 ] && [ "$NIGHTLY" -eq 1 ]; then
     echo "Use either --nightly or --minecraft-only, not both." >&2
+    exit 2
+fi
+if [ "$TIDY_ONLY" -eq 1 ] && [ "$NIGHTLY" -eq 1 ]; then
+    echo "Use either --tidy or --nightly, not both." >&2
+    exit 2
+fi
+if [ "$TIDY_ONLY" -eq 1 ] && [ "$DO_MINECRAFT" -eq 1 ]; then
+    echo "Use either --tidy or --minecraft-only, not both." >&2
     exit 2
 fi
 if [ "$(id -u)" -ne 0 ]; then
@@ -311,6 +327,46 @@ backup_minecraft() {
     resume_minecraft
 }
 
+# tidy_snapshots DO_PRUNE LEGACY_MIN_AGE_SECONDS
+# Keeps at most 3 rolling snapshots each for 'config' and 'minecraft'
+# (latest + ~1 week old + ~1 month old), plus at most 1 latest 'pre-update'
+# (for homelab-rollback) and 1 latest 'pre-change'. Forgets legacy ad-hoc tags
+# older than LEGACY_MIN_AGE_SECONDS.
+tidy_snapshots() {
+    local do_prune="$1" legacy_age_s="$2" cutoff_epoch snap_id snap_time snap_epoch
+    local -a legacy_ids=()
+
+    restic forget --tag config --group-by host \
+        --keep-last 1 --keep-weekly 2 --keep-monthly 2
+    restic forget --tag minecraft --group-by host \
+        --keep-last 1 --keep-weekly 2 --keep-monthly 2
+    restic forget --tag pre-update --group-by host --keep-last 1
+    restic forget --tag pre-change --group-by host --keep-last 1
+
+    cutoff_epoch=$(( $(date +%s) - legacy_age_s ))
+    while IFS=$'\t' read -r snap_id snap_time; do
+        [ -n "$snap_id" ] || continue
+        snap_epoch="$(date -d "$snap_time" +%s 2> /dev/null || true)"
+        if [ -n "$snap_epoch" ] && [ "$snap_epoch" -lt "$cutoff_epoch" ]; then
+            legacy_ids+=("$snap_id")
+        fi
+    done < <(
+        restic snapshots --json | jq -r '
+            .[]
+            | select(((.tags // []) | any(. == "config" or . == "minecraft" or . == "pre-update" or . == "pre-change")) | not)
+            | [.id, (.time // "")] | @tsv
+        '
+    )
+    if [ "${#legacy_ids[@]}" -gt 0 ]; then
+        log "Forgetting ${#legacy_ids[@]} legacy one-off snapshot(s)..."
+        restic forget "${legacy_ids[@]}"
+    fi
+
+    if [ "$do_prune" -eq 1 ]; then
+        restic prune
+    fi
+}
+
 if [ "$DO_CONFIG" -eq 1 ]; then
     backup_config
 fi
@@ -318,17 +374,25 @@ if [ "$DO_MINECRAFT" -eq 1 ]; then
     backup_minecraft
 fi
 
-# ---- Nightly housekeeping ----------------------------------------------------
+# ---- Tidy-only or Nightly housekeeping ---------------------------------------
+if [ "$TIDY_ONLY" -eq 1 ]; then
+    STAGE="tidying old snapshots"
+    tidy_snapshots 1 3600
+    STAGE="spot-checking the vault"
+    restic check --read-data-subset=2%
+    total_snaps="$(restic snapshots --json | jq -r 'length')"
+    vault_size="$(du -sh -- "$RESTIC_REPOSITORY" | cut -f1)"
+    log "Tidy finished OK in ${SECONDS}s ($total_snaps snapshot(s) kept, vault size $vault_size)"
+    exit 0
+fi
+
 if [ "$NIGHTLY" -eq 1 ]; then
     STAGE="tidying old snapshots"
-    # Every tag (config, minecraft, pre-update) is tidied on its own.
     if [ "$(date +%u)" -eq 7 ]; then
         # Sunday: also free the disk space of forgotten snapshots.
-        restic forget --group-by host,tags \
-            --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
+        tidy_snapshots 1 86400
     else
-        restic forget --group-by host,tags \
-            --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+        tidy_snapshots 0 86400
     fi
     STAGE="spot-checking the vault"
     restic check --read-data-subset=2%

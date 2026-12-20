@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # mcpc-pull - fetch new snapshots from the server's vault into the vault on the Archive disk.
 #
-# The server is only read (the login is read-only). This PC's copy keeps
-# 14 daily / 8 weekly / 12 monthly snapshots.
+# The server is only read (the login is read-only). This PC's copy mirrors MCPC's
+# compact retention: max 3 rolling 'config' snapshots, max 3 rolling 'minecraft'
+# snapshots, 1 latest 'pre-update', and 1 latest 'pre-change'.
 set -euo pipefail
 umask 077
 export LC_ALL=C.UTF-8
@@ -58,6 +59,43 @@ restic_pc() {
     nice -n 19 ionice -c 3 restic -r "$VAULT" --password-file "$PASSWORD_FILE" "$@"
 }
 
+# tidy_pc_snapshots DO_PRUNE : keep max 3 rolling config/minecraft snapshots,
+# 1 latest pre-update, 1 latest pre-change, and drop legacy ad-hoc tags > 24h old.
+tidy_pc_snapshots() {
+    local do_prune="$1" cutoff_epoch snap_id snap_time snap_epoch
+    local -a legacy_ids=()
+
+    restic_pc forget --tag config --group-by host \
+        --keep-last 1 --keep-weekly 2 --keep-monthly 2 || return 1
+    restic_pc forget --tag minecraft --group-by host \
+        --keep-last 1 --keep-weekly 2 --keep-monthly 2 || return 1
+    restic_pc forget --tag pre-update --group-by host --keep-last 1 || return 1
+    restic_pc forget --tag pre-change --group-by host --keep-last 1 || return 1
+
+    cutoff_epoch=$(( $(date +%s) - 86400 ))
+    while IFS=$'\t' read -r snap_id snap_time; do
+        [ -n "$snap_id" ] || continue
+        snap_epoch="$(date -d "$snap_time" +%s 2> /dev/null || true)"
+        if [ -n "$snap_epoch" ] && [ "$snap_epoch" -lt "$cutoff_epoch" ]; then
+            legacy_ids+=("$snap_id")
+        fi
+    done < <(
+        restic_pc snapshots --json | jq -r '
+            .[]
+            | select(((.tags // []) | any(. == "config" or . == "minecraft" or . == "pre-update" or . == "pre-change")) | not)
+            | [.id, (.time // "")] | @tsv
+        '
+    )
+    if [ "${#legacy_ids[@]}" -gt 0 ]; then
+        log "Forgetting ${#legacy_ids[@]} legacy one-off snapshot(s)..."
+        restic_pc forget "${legacy_ids[@]}" || return 1
+    fi
+
+    if [ "$do_prune" -eq 1 ]; then
+        restic_pc prune || return 1
+    fi
+}
+
 # 2. Fetch new snapshots, if the server answers within 10 seconds.
 failed=0
 if printf 'ls %s\n' "$SOURCE_CONFIG_FILE" |
@@ -67,15 +105,13 @@ if printf 'ls %s\n' "$SOURCE_CONFIG_FILE" |
         log "Copy finished."
         # 3. Tidy old snapshots here. Once a week also free the disk space.
         if [ ! -e "$STATE_DIR/last-prune" ] || [ -n "$(find "$STATE_DIR/last-prune" -mtime +6)" ]; then
-            if restic_pc forget --group-by host,tags \
-                --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune; then
+            if tidy_pc_snapshots 1; then
                 touch -- "$STATE_DIR/last-prune"
             else
                 failed=1
             fi
         else
-            restic_pc forget --group-by host,tags \
-                --keep-daily 14 --keep-weekly 8 --keep-monthly 12 || failed=1
+            tidy_pc_snapshots 0 || failed=1
         fi
     else
         failed=1

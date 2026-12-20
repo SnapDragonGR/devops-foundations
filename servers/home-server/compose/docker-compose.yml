@@ -84,7 +84,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 512M
 
   sonarr:
     image: lscr.io/linuxserver/sonarr:latest
@@ -150,7 +150,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 512M
 
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
@@ -193,7 +193,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 4G
         reservations:
           devices:
             - driver: nvidia
@@ -235,7 +235,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 256M
   
   cleanuparr:
     image: ghcr.io/cleanuparr/cleanuparr:latest
@@ -256,7 +256,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 512M
 
   swag:
     image: lscr.io/linuxserver/swag:latest

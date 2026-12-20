@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # homelab-deploy — Human-run deploy helper for MCPC ops, compose, and restarts.
-# Enforces preflight checks, Step 0 live backup, Gluetun/fail2ban couplings,
-# visudo/sshd validation, and post-change homelab-smoke-test verification.
+# Enforces preflight checks, smart pre-change backup (shared 'pre-change' tag on
+# ops/compose, auto-skipped if <60m old; skipped on simple restarts), Gluetun/fail2ban
+# couplings, visudo/sshd validation, and post-change homelab-smoke-test verification.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 LIB_PATH="/usr/local/bin/homelab-lib.sh"
@@ -23,6 +24,8 @@ ALLOW_DIRTY=0
 ALLOW_MC=0
 APPLY_SSH=0
 FULL_SMOKE=0
+NO_BACKUP=0
+WITH_BACKUP=0
 
 STEP0_TAG=""
 STEP0_SNAP=""
@@ -41,7 +44,13 @@ Flags:
   --allow-mc      Required when targeting the Minecraft service ('mc')
   --apply-ssh     Install changed /etc/ssh/sshd_config.d drop-ins, run sshd -t, reload ssh
   --full-smoke    Run full homelab-smoke-test (including indexers) instead of --no-indexers
+  --no-backup     Skip pre-change backup on ops/compose
+  --with-backup   Force a pre-change backup (including on restart or if <60m since last backup)
   -h, --help      Show this help
+
+Backups:
+  ops/compose take one shared 'pre-change' snapshot (auto-skipped if a settings
+  snapshot is <60m old). Simple 'restart' skips backups unless --with-backup is set.
 EOF
 }
 
@@ -147,10 +156,48 @@ preflight_common() {
     fi
 }
 
+latest_settings_backup_age() {
+    local snap_time snap_epoch max_epoch=0 now_epoch
+    now_epoch="$(date +%s)"
+    while IFS= read -r snap_time; do
+        [ -n "$snap_time" ] || continue
+        snap_epoch="$(date -d "$snap_time" +%s 2> /dev/null || true)"
+        if [ -n "$snap_epoch" ] && [ "$snap_epoch" -gt "$max_epoch" ]; then
+            max_epoch="$snap_epoch"
+        fi
+    done < <(
+        (
+            load_restic
+            restic snapshots --json 2> /dev/null | jq -r '
+                .[]
+                | select((.tags // []) | any(. == "config" or . == "pre-update" or . == "pre-change"))
+                | .time // empty
+            '
+        ) 2> /dev/null || true
+    )
+    if [ "$max_epoch" -gt 0 ]; then
+        echo $((now_epoch - max_epoch))
+        return 0
+    fi
+    return 1
+}
+
 run_step0_backup() {
-    local raw_tag="$1" tag snap=""
-    tag="$(printf '%s' "$raw_tag" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-' | cut -c1-48)"
-    [[ "$tag" =~ ^[a-z0-9-]+$ ]] || die "Invalid backup tag generated from '$raw_tag'"
+    local tag="pre-change" age="" snap=""
+
+    if [ "$NO_BACKUP" -eq 1 ]; then
+        log "Skipping pre-change backup (--no-backup)."
+        return 0
+    fi
+
+    if [ "$WITH_BACKUP" -ne 1 ]; then
+        age="$(latest_settings_backup_age || true)"
+        if [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -lt 3600 ]; then
+            log "Skipping pre-change backup: settings snapshot already taken $((age / 60))m ago (pass --with-backup to force)."
+            return 0
+        fi
+    fi
+
     STEP0_TAG="$tag"
 
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -257,7 +304,7 @@ cmd_ops() {
 
     if [ "$DRY_RUN" -eq 1 ]; then
         log "[dry-run] Preflight OK (bash -n, py_compile, visudo -cf passed)."
-        run_step0_backup "pre-ops-deploy"
+        run_step0_backup "pre-change"
         log "[dry-run] Would install ops/bin/* -> /usr/local/bin/ (homelab-lib.sh 0644, others 0755)"
         log "[dry-run] Would install ops/systemd/* -> /etc/systemd/system/ (0644) + systemctl daemon-reload"
         [ -d /etc/homelab-agent ] && log "[dry-run] Would install ops/agent/settings.json -> /etc/homelab-agent/settings.json (AGENTS.md untouched)"
@@ -271,7 +318,7 @@ cmd_ops() {
         return 0
     fi
 
-    run_step0_backup "pre-ops-deploy"
+    run_step0_backup "pre-change"
 
     for f in "$OPS_DIR/bin"/*; do
         [ -f "$f" ] || continue
@@ -386,7 +433,7 @@ cmd_compose() {
 
     if [ "$DRY_RUN" -eq 1 ]; then
         log "[dry-run] Compose config syntax valid."
-        run_step0_backup "pre-compose-${services[0]}"
+        run_step0_backup "pre-change"
         if [ "$has_gluetun" -eq 1 ]; then
             log "[dry-run] Would recreate gluetun first, wait for healthy, then force-recreate VPN dependents: ${vpn_deps[*]:-none}"
             [ "${#other_main[@]}" -gt 0 ] && log "[dry-run] Would apply main compose services: ${other_main[*]}"
@@ -403,7 +450,7 @@ cmd_compose() {
         return 0
     fi
 
-    run_step0_backup "pre-compose-${services[0]}"
+    run_step0_backup "pre-change"
 
     if [ "$has_gluetun" -eq 1 ]; then
         log "Recreating gluetun first..."
@@ -459,7 +506,11 @@ cmd_restart() {
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        run_step0_backup "pre-restart-${svc}"
+        if [ "$WITH_BACKUP" -eq 1 ]; then
+            run_step0_backup "pre-change"
+        else
+            log "Skipping backup for simple container restart (pass --with-backup to force)."
+        fi
         if [ "$gluetun_touched" -eq 1 ]; then
             log "[dry-run] Would restart gluetun, wait for healthy, then force-recreate running VPN dependents: ${vpn_deps[*]:-none}"
         else
@@ -472,7 +523,11 @@ cmd_restart() {
         return 0
     fi
 
-    run_step0_backup "pre-restart-${svc}"
+    if [ "$WITH_BACKUP" -eq 1 ]; then
+        run_step0_backup "pre-change"
+    else
+        log "Skipping backup for simple container restart (pass --with-backup to force)."
+    fi
 
     if [ "$gluetun_touched" -eq 1 ]; then
         log "Restarting gluetun..."
@@ -519,6 +574,12 @@ while [ "$#" -gt 0 ]; do
         --full-smoke)
             FULL_SMOKE=1
             ;;
+        --no-backup)
+            NO_BACKUP=1
+            ;;
+        --with-backup)
+            WITH_BACKUP=1
+            ;;
         --)
             shift
             while [ "$#" -gt 0 ]; do
@@ -540,6 +601,10 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$NO_BACKUP" -eq 1 ] && [ "$WITH_BACKUP" -eq 1 ]; then
+    die "Pass either --no-backup or --with-backup, not both."
+fi
 
 if [ -z "$subcmd" ] || [ "$subcmd" = "help" ]; then
     usage
