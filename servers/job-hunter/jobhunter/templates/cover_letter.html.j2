@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <title>{{ candidate.full_name }} — {{ labels.cover_letter_title }}</title>
+  <style>
+    @page {
+      size: A4;
+      margin: {% if compact %}13mm 16mm{% else %}18mm 20mm{% endif %};
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+      color: #1c2430;
+      font-size: {% if compact %}9.4pt{% else %}10pt{% endif %};
+      line-height: {% if compact %}1.32{% else %}1.42{% endif %};
+    }
+
+    .header {
+      border-bottom: 1.5pt solid #1c2430;
+      padding-bottom: {% if compact %}6pt{% else %}9pt{% endif %};
+      margin-bottom: {% if compact %}12pt{% else %}18pt{% endif %};
+    }
+
+    .name {
+      margin: 0 0 2pt 0;
+      font-size: {% if compact %}16.5pt{% else %}18.5pt{% endif %};
+      font-weight: 700;
+      letter-spacing: 0.4pt;
+      color: #0f172a;
+    }
+
+    .meta-line {
+      margin: 1pt 0 0 0;
+      font-size: {% if compact %}8.3pt{% else %}8.8pt{% endif %};
+      color: #3b4656;
+    }
+
+    .meta-line a {
+      color: #1d4e89;
+      text-decoration: none;
+    }
+
+    .letter-meta {
+      margin-bottom: {% if compact %}10pt{% else %}15pt{% endif %};
+      font-size: {% if compact %}9pt{% else %}9.5pt{% endif %};
+      color: #334155;
+    }
+
+    .letter-meta p {
+      margin: 0 0 2pt 0;
+    }
+
+    .subject {
+      margin: 0 0 {% if compact %}10pt{% else %}14pt{% endif %} 0;
+      font-weight: 700;
+      font-size: {% if compact %}10pt{% else %}10.6pt{% endif %};
+      color: #0f3a63;
+    }
+
+    .greeting {
+      margin: 0 0 {% if compact %}8pt{% else %}11pt{% endif %} 0;
+    }
+
+    .para {
+      margin: 0 0 {% if compact %}8pt{% else %}10.5pt{% endif %} 0;
+      text-align: left;
+    }
+
+    .signoff {
+      margin-top: {% if compact %}12pt{% else %}18pt{% endif %};
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .signoff p {
+      margin: 0 0 3pt 0;
+    }
+
+    .signature-name {
+      font-weight: 700;
+      color: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <h1 class="name">{{ candidate.full_name }}</h1>
+    <p class="meta-line">
+      {{ candidate.location }}
+      {% if candidate.phone %} | {{ candidate.phone }}{% endif %}
+      {% if candidate.email %} | {{ candidate.email }}{% endif %}
+    </p>
+    <p class="meta-line">
+      {% if candidate.linkedin_display %}
+        {% if candidate.linkedin_url %}<a href="{{ candidate.linkedin_url }}">{{ candidate.linkedin_display }}</a>{% else %}{{ candidate.linkedin_display }}{% endif %}
+      {% endif %}
+      {% if candidate.github_display %}
+        {% if candidate.linkedin_display %} | {% endif %}
+        {% if candidate.github_url %}<a href="{{ candidate.github_url }}">{{ candidate.github_display }}</a>{% else %}{{ candidate.github_display }}{% endif %}
+      {% endif %}
+    </p>
+  </header>
+
+  <div class="letter-meta">
+    <p>{{ date_iso }}</p>
+    <p>{{ employer }}</p>
+    {% if job_location %}<p>{{ job_location }}</p>{% endif %}
+  </div>
+
+  <p class="subject">{{ labels.subject_prefix }}: {{ job_title }}</p>
+
+  <p class="greeting">{{ labels.greeting }} {{ employer }},</p>
+
+  {% for para in paragraphs %}
+  <p class="para">{{ para }}</p>
+  {% endfor %}
+
+  <div class="signoff">
+    <p>{{ labels.signoff }},</p>
+    <p class="signature-name">{{ candidate.full_name }}</p>
+  </div>
+</body>
+</html>

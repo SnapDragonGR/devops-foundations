@@ -7,6 +7,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+import secrets
 import signal
 import socket
 import sys
@@ -146,6 +147,108 @@ class TelegramClient:
             payload["reply_markup"] = reply_markup
         self._call("editMessageReplyMarkup", payload)
 
+    def send_document(
+        self,
+        file_path: Path,
+        caption: str = "",
+        parse_mode: str = "HTML",
+    ) -> int:
+        if not self.bot_token:
+            raise TelegramError("JOBHUNTER_TG_BOT_TOKEN is not configured")
+        if not self.allowed_chat_id:
+            raise TelegramError("JOBHUNTER_TG_CHAT_ID is not configured")
+
+        p = Path(file_path)
+        file_bytes = p.read_bytes()
+        safe_name = p.name.replace('"', "").replace("\r", "").replace("\n", "")
+        boundary = f"jobhunter-{secrets.token_hex(16)}"
+
+        parts: list[bytes] = []
+
+        def _add_field(name: str, value: str) -> None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n".encode("utf-8")
+            )
+
+        _add_field("chat_id", self.allowed_chat_id)
+        if caption:
+            _add_field("caption", caption[:1000])
+            _add_field("parse_mode", parse_mode)
+
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="document"; filename="{safe_name}"\r\n'
+            f"Content-Type: application/pdf\r\n\r\n".encode("utf-8")
+            + file_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+
+        url = f"{TELEGRAM_API_BASE}/bot{self.bot_token}/sendDocument"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+                "User-Agent": "job-hunter/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 45.0)) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            finally:
+                exc.close()
+            raise TelegramError(
+                _scrub_token(f"Telegram sendDocument HTTP {exc.code}: {err_body}", self.bot_token)
+            ) from None
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            socket.timeout,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            raise TelegramError(
+                _scrub_token(f"Telegram sendDocument transport error: {exc}", self.bot_token)
+            ) from None
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise TelegramError(f"Telegram sendDocument invalid JSON: {exc}") from None
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = _scrub_token(
+                str(data.get("description") if isinstance(data, dict) else data),
+                self.bot_token,
+            )
+            raise TelegramError(f"Telegram sendDocument refused: {desc[:300]}")
+        res = data.get("result")
+        if isinstance(res, dict) and isinstance(res.get("message_id"), int):
+            return int(res["message_id"])
+        return 0
+
+    def register_commands(self) -> None:
+        self._call(
+            "setMyCommands",
+            {
+                "commands": [
+                    {"command": "status", "description": "DB counts, last runs, and LLM status"},
+                    {"command": "pause", "description": "Hold LLM scoring and drafting"},
+                    {"command": "resume", "description": "Resume LLM scoring and drafting"},
+                    {"command": "help", "description": "Show available commands"},
+                ]
+            },
+        )
+
     def get_updates(self, offset: int | None = None, timeout: int = 30) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout,
@@ -159,6 +262,26 @@ class TelegramClient:
 
 def job_card_keyboard(job_id: int, status: str = "shortlisted") -> dict[str, Any]:
     if status == "shortlisted":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📄 Draft", "callback_data": f"draft:{job_id}"},
+                    {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
+                    {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
+                ]
+            ]
+        }
+    if status == "queued_draft":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "⏳ Queued", "callback_data": f"noop:{job_id}"},
+                    {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
+                    {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
+                ]
+            ]
+        }
+    if status == "drafted":
         return {
             "inline_keyboard": [
                 [
@@ -328,6 +451,25 @@ def handle_update(
         raw_data = str(cb.get("data") or "")
         msg_id = msg.get("message_id")
         parts = raw_data.split(":")
+        if len(parts) == 2 and parts[0] == "draft" and parts[1].isdigit():
+            job_id = int(parts[1])
+            updated = store.queue_draft(job_id)
+            if updated is None:
+                tg.answer_callback_query(cb_id, f"Job #{job_id} not found")
+                return True
+            tg.answer_callback_query(cb_id, "Queued — drafts on next drain (<= 30m)")
+            if isinstance(msg_id, int):
+                try:
+                    tg.edit_message_reply_markup(
+                        msg_id,
+                        job_card_keyboard(job_id, "queued_draft"),
+                    )
+                except TelegramError:
+                    pass
+            return True
+        if len(parts) == 2 and parts[0] == "noop" and parts[1].isdigit():
+            tg.answer_callback_query(cb_id, "Already queued — drafts on next drain (<= 30m)")
+            return True
         if len(parts) == 3 and parts[0] == "mark" and parts[1].isdigit():
             job_id = int(parts[1])
             target_status = parts[2]
@@ -410,6 +552,10 @@ def run_bot_loop(
     offset_raw = store.get_state("tg_update_offset")
     offset = int(offset_raw) if offset_raw and offset_raw.isdigit() else None
     backoff = 2.0
+    try:
+        tg.register_commands()
+    except TelegramError as exc:
+        print(f"bot setMyCommands failed: {exc}", file=sys.stderr, flush=True)
     _touch_heartbeat(heartbeat_path)
 
     while not stop_requested:

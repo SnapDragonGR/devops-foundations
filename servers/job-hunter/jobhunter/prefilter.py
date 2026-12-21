@@ -30,7 +30,7 @@ _CLEARANCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # Seniority hard-reject rules (STRICTLY normalized headline only, NEVER body).
 _SENIOR_TITLE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
-        r"(?:^|[\s\-/,(])(senior(?:a)?|lead|principal|staff|manager|head\s+of|director)(?=$|[\s\-/,)])",
+        r"(?:^|[\s\-/,(])(senior(?:a)?|erfaren|erfarna|lead|principal|staff|manager|head\s+of|director)(?=$|[\s\-/,)])",
         re.IGNORECASE,
     ),
     re.compile(

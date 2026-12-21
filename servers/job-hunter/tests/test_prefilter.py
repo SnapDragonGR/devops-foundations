@@ -63,6 +63,7 @@ class TestPrefilterSeniority(unittest.TestCase):
         titles = [
             "Senior Linux Admin",
             "Seniora utvecklare (DevOps)",
+            "Erfaren systemutvecklare Backend",
             "Driftchef",
             "IT-chef",
             "Systemarkitekt",

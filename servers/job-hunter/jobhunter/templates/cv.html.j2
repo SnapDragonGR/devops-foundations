@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <title>{{ candidate.full_name }} — CV</title>
+  <style>
+    @page {
+      size: A4;
+      margin: {% if compact %}10mm 12mm{% else %}13mm 14mm{% endif %};
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+      color: #1c2430;
+      font-size: {% if compact %}8.7pt{% else %}9.3pt{% endif %};
+      line-height: {% if compact %}1.24{% else %}1.32{% endif %};
+    }
+
+    .header {
+      border-bottom: 1.5pt solid #1c2430;
+      padding-bottom: {% if compact %}5pt{% else %}7pt{% endif %};
+      margin-bottom: {% if compact %}7pt{% else %}10pt{% endif %};
+    }
+
+    .name {
+      margin: 0 0 2pt 0;
+      font-size: {% if compact %}16.5pt{% else %}18.5pt{% endif %};
+      font-weight: 700;
+      letter-spacing: 0.4pt;
+      color: #0f172a;
+    }
+
+    .meta-line {
+      margin: 1pt 0 0 0;
+      font-size: {% if compact %}8pt{% else %}8.5pt{% endif %};
+      color: #3b4656;
+    }
+
+    .meta-line a {
+      color: #1d4e89;
+      text-decoration: none;
+    }
+
+    .section {
+      margin-bottom: {% if compact %}7pt{% else %}10pt{% endif %};
+    }
+
+    .section-title {
+      margin: 0 0 {% if compact %}3pt{% else %}4.5pt{% endif %} 0;
+      padding-bottom: 1.5pt;
+      border-bottom: 0.75pt solid #cbd5e1;
+      font-size: {% if compact %}8.6pt{% else %}9.2pt{% endif %};
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.8pt;
+      color: #0f3a63;
+    }
+
+    .summary {
+      margin: 0;
+    }
+
+    .skills-text {
+      margin: 0;
+      color: #1f2937;
+    }
+
+    .entry {
+      margin-bottom: {% if compact %}5pt{% else %}7pt{% endif %};
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .entry:last-child {
+      margin-bottom: 0;
+    }
+
+    .entry-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8pt;
+    }
+
+    .entry-title {
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    .entry-sub {
+      font-size: {% if compact %}8.1pt{% else %}8.6pt{% endif %};
+      color: #334155;
+      margin: 0.5pt 0 1.5pt 0;
+    }
+
+    .entry-period {
+      font-size: {% if compact %}7.9pt{% else %}8.3pt{% endif %};
+      color: #475569;
+      white-space: nowrap;
+    }
+
+    ul.bullets {
+      margin: 1.5pt 0 0 0;
+      padding-left: 13pt;
+    }
+
+    ul.bullets li {
+      margin-bottom: {% if compact %}1.5pt{% else %}2pt{% endif %};
+    }
+
+    ul.bullets li:last-child {
+      margin-bottom: 0;
+    }
+
+    .inline-note {
+      margin: 1.5pt 0 0 0;
+      font-size: {% if compact %}8pt{% else %}8.5pt{% endif %};
+      color: #334155;
+    }
+
+    .lang-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .lang-list li {
+      display: inline;
+    }
+
+    .lang-list li:not(:last-child)::after {
+      content: "  ·  ";
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <h1 class="name">{{ candidate.full_name }}</h1>
+    <p class="meta-line">
+      {{ candidate.location }}
+      {% if candidate.phone %} | {{ candidate.phone }}{% endif %}
+      {% if candidate.email %} | {{ candidate.email }}{% endif %}
+    </p>
+    <p class="meta-line">
+      {% if candidate.linkedin_display %}
+        {% if candidate.linkedin_url %}<a href="{{ candidate.linkedin_url }}">{{ candidate.linkedin_display }}</a>{% else %}{{ candidate.linkedin_display }}{% endif %}
+      {% endif %}
+      {% if candidate.github_display %}
+        {% if candidate.linkedin_display %} | {% endif %}
+        {% if candidate.github_url %}<a href="{{ candidate.github_url }}">{{ candidate.github_display }}</a>{% else %}{{ candidate.github_display }}{% endif %}
+      {% endif %}
+    </p>
+    <p class="meta-line">
+      {{ work_authorization }}
+      {% if driving_license %} | {{ labels.driving_license }}: {{ driving_license }}{% endif %}
+    </p>
+  </header>
+
+  <section class="section">
+    <h2 class="section-title">{{ labels.summary }}</h2>
+    <p class="summary">{{ summary }}</p>
+  </section>
+
+  {% if skills %}
+  <section class="section">
+    <h2 class="section-title">{{ labels.skills }}</h2>
+    <p class="skills-text">{{ skills | join(" · ") }}</p>
+  </section>
+  {% endif %}
+
+  {% if experience_entries %}
+  <section class="section">
+    <h2 class="section-title">{{ labels.experience }}</h2>
+    {% for entry in experience_entries %}
+    <div class="entry">
+      <div class="entry-head">
+        <span class="entry-title">{{ entry.title }}</span>
+        <span class="entry-period">{{ entry.period }}</span>
+      </div>
+      <div class="entry-sub">{{ entry.employer }}</div>
+      <ul class="bullets">
+        {% for bullet in entry.bullets %}
+        <li>{{ bullet }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </section>
+  {% endif %}
+
+  {% if project_entries %}
+  <section class="section">
+    <h2 class="section-title">{{ labels.projects }}</h2>
+    {% for entry in project_entries %}
+    <div class="entry">
+      <div class="entry-head">
+        <span class="entry-title">{{ entry.name }}</span>
+        <span class="entry-period">{{ entry.period }}</span>
+      </div>
+      <ul class="bullets">
+        {% for bullet in entry.bullets %}
+        <li>{{ bullet }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </section>
+  {% endif %}
+
+  {% if education_entries %}
+  <section class="section">
+    <h2 class="section-title">{{ labels.education }}</h2>
+    {% for edu in education_entries %}
+    <div class="entry">
+      <div class="entry-head">
+        <span class="entry-title">{{ edu.program }}</span>
+        <span class="entry-period">{{ edu.period }}</span>
+      </div>
+      <div class="entry-sub">{{ edu.institution }}</div>
+      {% if edu.meta %}
+      <p class="inline-note">{{ edu.meta }}</p>
+      {% endif %}
+      {% if edu.coursework %}
+      <p class="inline-note"><strong>{{ labels.coursework }}:</strong> {{ edu.coursework }}</p>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </section>
+  {% endif %}
+
+  {% if languages %}
+  <section class="section">
+    <h2 class="section-title">{{ labels.languages }}</h2>
+    <ul class="lang-list">
+      {% for item in languages %}
+      <li><strong>{{ item.name }}</strong> ({{ item.level }})</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+</body>
+</html>

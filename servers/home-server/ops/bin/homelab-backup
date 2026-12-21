@@ -18,6 +18,7 @@ export LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly CONFIG_DIR=/srv/media/config
+readonly JOBHUNTER_DIR=/var/lib/job-hunter
 readonly MEDIA_MOUNT=/srv/media/data
 readonly STAGING=/srv/media/data/backups/staging
 readonly RESTIC_ENV=/etc/homelab/restic.env
@@ -202,8 +203,14 @@ backup_config() {
         "$CONFIG_DIR/**/logs" \
         "$CONFIG_DIR/jellyfin/cache" \
         "$CONFIG_DIR/jellyfin/**/transcodes" \
+        "$JOBHUNTER_DIR/*.lock" \
         "/home/agent/.gemini" \
         > "$STAGING/exclude-list.txt"
+
+    local -a db_search_dirs=("$CONFIG_DIR")
+    if [ -d "$JOBHUNTER_DIR" ]; then
+        db_search_dirs+=("$JOBHUNTER_DIR")
+    fi
 
     while IFS= read -r -d '' src; do
         # A real SQLite file starts with these 15 letters. Anything else is saved as a normal file.
@@ -225,7 +232,7 @@ backup_config() {
             rm -f -- "$dest"
             DB_FAILED=$((DB_FAILED + 1))
         fi
-    done < <(find "$CONFIG_DIR" -path "$CONFIG_DIR/npm" -prune -o -type f \
+    done < <(find "${db_search_dirs[@]}" -path "$CONFIG_DIR/npm" -prune -o -type f \
         \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) -print0 | sort -z)
     log "Databases copied safely: $DB_OK, failed: $DB_FAILED"
 
@@ -257,6 +264,7 @@ backup_config() {
     STAGE="building the file list"
     : > "$STAGING/backup-list.txt"
     add_path "$CONFIG_DIR"
+    add_path "$JOBHUNTER_DIR"
     add_path "$STAGING"
     add_path /srv/media/compose/.env
     add_path /home/gleb/devops-foundations/servers/home-server/compose/.env

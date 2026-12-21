@@ -238,3 +238,34 @@ def build_repair_messages(
             ),
         },
     ]
+
+
+def build_shorten_messages(
+    original_messages: list[dict[str, str]],
+    prev_output: str,
+    cv_pages: int,
+    cl_pages: int,
+) -> list[dict[str, str]]:
+    """Build a 1-shot shorten prompt when rendered A4 PDFs exceed page budgets."""
+    issues: list[str] = []
+    if cv_pages > 2:
+        issues.append(f"CV rendered to {cv_pages} A4 pages (maximum allowed is 2).")
+    if cl_pages > 1:
+        issues.append(f"Cover letter rendered to {cl_pages} A4 pages (maximum allowed is 1).")
+    issue_text = "\n".join(f"- {line}" for line in issues) or "- Output exceeded target A4 page budget."
+    return [
+        *original_messages,
+        {"role": "assistant", "content": prev_output[:6000]},
+        {
+            "role": "user",
+            "content": (
+                "The PDF layout overflowed its strict A4 page limit:\n"
+                f"{issue_text}\n\n"
+                "Shorten the prose by about 15-20% so it fits comfortably:\n"
+                "- Trim cv_summary and tailored_bullets text (or keep 5-6 strongest unique fact_ids if CV overflowed).\n"
+                "- Tighten cover_letter_paragraphs to ~170-220 words total if the cover letter overflowed.\n"
+                "- Keep every fact_id valid and unique, keep selected_skills verbatim from allowed_skills, "
+                "keep the Swedish honesty sentence if language is 'sv', and emit ONLY plain-text valid JSON."
+            ),
+        },
+    ]

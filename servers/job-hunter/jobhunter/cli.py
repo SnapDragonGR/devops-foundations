@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 import sys
+
+import yaml
 
 from .config import load_config
 from .db import HUMAN_MARKABLE_STATUSES, JobStore
 from .llm_client import LLMHTTPError, LLMOfflineError, OpenAICompatClient
-from .pipeline import LockBusyError, run_drain, run_ingest
+from .pipeline import LockBusyError, draft_single_job, run_drain, run_ingest
+from .renderer import render_application_bundle, write_bundle_artifacts
 from .telegram import TelegramClient, run_bot_loop
 
 
@@ -38,9 +43,109 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument("job_id", type=int, help="Canonical job ID")
     p_mark.add_argument("status", choices=sorted(HUMAN_MARKABLE_STATUSES))
 
+    p_draft = sub.add_parser("draft", help="Queue a job for drafting or run Stage 2 immediately")
+    p_draft.add_argument("job_id", type=int, help="Canonical job ID")
+    p_draft.add_argument("--now", action="store_true", help="Draft immediately instead of queueing")
+
+    p_smoke = sub.add_parser("render-smoke", help="Render EN+SV smoke-test PDFs via Jinja2+WeasyPrint")
+    p_smoke.add_argument("--baseline", default=None, help="Override baseline YAML path")
+    p_smoke.add_argument("--out-dir", default="/tmp/jobhunter-render-smoke", help="Output directory")
+
     sub.add_parser("pause", help="Pause LLM scoring during drain")
     sub.add_parser("resume", help="Resume LLM scoring during drain")
     return parser
+
+
+def _build_synthetic_tailored(baseline: dict, lang: str) -> dict:
+    skills = [str(s) for s in (baseline.get("allowed_skills") or [])[:8]]
+    bullets: list[dict[str, str]] = []
+    for section in ("experience", "projects"):
+        for entry in baseline.get(section) or []:
+            for fact in entry.get("facts") or []:
+                fid = str(fact.get("fact_id") or "").strip()
+                key = "text_sv" if lang == "sv" else "text_en"
+                txt = str(fact.get(key) or fact.get("text_en") or "").strip()
+                if fid and txt and len(bullets) < 6:
+                    bullets.append({"fact_id": fid, "text": txt[:150]})
+    if lang == "sv":
+        summary = (
+            "Sistaårsstudent i mjukvaruteknik med praktisk erfarenhet av Linux, Docker, "
+            "Ansible, nätverk och automatiserad drift. Förväntad examen maj 2027."
+        )
+        paras = [
+            (
+                "Jag söker rollen som junior drifttekniker inför min förväntade examen i maj 2027. "
+                "Jag är varaktigt bosatt i Sverige, har B-körkort och är öppen för flytt."
+            ),
+            (
+                "Jag arbetar deltid med Linux-staging, Ansible, Docker Compose, nätverk, "
+                "övervakning och tydlig dokumentation via Git pull requests."
+            ),
+            (
+                "Engelska är mitt flytande arbetsspråk och min svenska är grundläggande men "
+                "aktivt under utveckling. Tack för att ni läser min ansökan."
+            ),
+        ]
+    else:
+        summary = (
+            "Final-year Software Engineering student graduating May 2027 with hands-on "
+            "Linux, Docker Compose, Ansible, networking, and automated operations experience."
+        )
+        paras = [
+            (
+                "I am applying for the Junior Linux Operations role while completing my degree "
+                "at Linnaeus University (expected May 2027). I am an EU Long-Term Resident with "
+                "a B driving license and open to relocating across Sweden."
+            ),
+            (
+                "My background combines PR-reviewed staging infrastructure work with operating "
+                "a Debian 13 server using Docker Compose, Ansible, firewalld, WireGuard, and "
+                "automated Restic backups with restore checks."
+            ),
+            (
+                "I work fluently in English and am actively improving my Swedish. Thank you for "
+                "your time and consideration."
+            ),
+        ]
+    return {
+        "language": lang,
+        "cv_summary": summary,
+        "selected_skills": skills,
+        "tailored_bullets": bullets,
+        "cover_letter_paragraphs": paras,
+    }
+
+
+def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
+    with baseline_path.open("r", encoding="utf-8") as fh:
+        baseline = yaml.safe_load(fh)
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    report: dict[str, object] = {}
+    ok = True
+    for idx, lang in enumerate(("en", "sv"), start=1):
+        tailored = _build_synthetic_tailored(baseline, lang)
+        job = {
+            "id": idx,
+            "employer_raw": "Smoke Test AB",
+            "title_raw": "Junior Linux Operations Technician",
+            "locations_json": json.dumps(["Växjö"]),
+        }
+        bundle = render_application_bundle(baseline, tailored, job, lang, today_iso)
+        paths = write_bundle_artifacts(out_dir, job, tailored, bundle)
+        cv_magic = bundle.cv_pdf[:5] == b"%PDF-"
+        cl_magic = bundle.cl_pdf[:5] == b"%PDF-"
+        lang_ok = cv_magic and cl_magic and bundle.cv_pages <= 2 and bundle.cl_pages == 1
+        ok = ok and lang_ok
+        report[lang] = {
+            "ok": lang_ok,
+            "cv_pages": bundle.cv_pages,
+            "cv_compact": bundle.cv_compact,
+            "cl_pages": bundle.cl_pages,
+            "cl_compact": bundle.cl_compact,
+            "dir": str(paths["dir"]),
+        }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,6 +207,42 @@ def main(argv: list[str] | None = None) -> int:
                         f"{row['ad_language']:<2} dl:{deadline:<10} "
                         f"{row['title_raw']} — {row['employer_raw']}{reason}"
                     )
+                return 0
+
+            if args.command == "render-smoke":
+                b_path = Path(args.baseline) if args.baseline else config.baseline_path
+                return _run_render_smoke(b_path, Path(args.out_dir))
+
+            if args.command == "draft":
+                if not args.now:
+                    updated = store.queue_draft(args.job_id)
+                    if updated is None:
+                        print(f"Job #{args.job_id} not found", file=sys.stderr)
+                        return 1
+                    print(f"Queued #{args.job_id} for drafting")
+                    return 0
+                job_row = store.fetch_job_with_eval(args.job_id)
+                if job_row is None:
+                    print(f"Job #{args.job_id} not found", file=sys.stderr)
+                    return 1
+                client = OpenAICompatClient(config.llm_base_url, config.llm_api_key)
+                models = client.probe(timeout=config.llm_probe_timeout)
+                model = config.llm_model or (models[0] if models else "")
+                if not model:
+                    print("No LLM model available", file=sys.stderr)
+                    return 2
+                with config.baseline_path.open("r", encoding="utf-8") as fh:
+                    baseline = yaml.safe_load(fh)
+                res = draft_single_job(
+                    config=config,
+                    store=store,
+                    job_row=job_row,
+                    llm_client=client,
+                    model=model,
+                    baseline=baseline,
+                    tg=_optional_tg(config),
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 
             if args.command == "mark":

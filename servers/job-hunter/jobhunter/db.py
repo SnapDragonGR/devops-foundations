@@ -493,7 +493,7 @@ class JobStore:
 
     def oldest_queued_score_time(self) -> datetime | None:
         row = self.conn.execute(
-            "SELECT MIN(first_seen_at) AS oldest FROM jobs WHERE status = 'queued_score'"
+            "SELECT MIN(updated_at) AS oldest FROM jobs WHERE status IN ('queued_score', 'queued_draft')"
         ).fetchone()
         if row is None or not row["oldest"]:
             return None
@@ -587,13 +587,154 @@ class JobStore:
                   SELECT MAX(id) FROM evaluations
                   WHERE job_id = j.id AND stage = 'stage1'
               )
-            WHERE j.status = 'shortlisted' AND j.notified_at IS NULL
+            WHERE j.status IN ('shortlisted', 'queued_draft') AND j.notified_at IS NULL
             ORDER BY j.fit_score DESC, j.id ASC
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def queue_draft(
+        self,
+        job_id: int,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        ts = _iso_utc(now_utc or datetime.now(timezone.utc))
+        self.conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'queued_draft', attempts = 0, last_error = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (ts, job_id),
+        )
+        self.conn.commit()
+        updated = self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(updated) if updated is not None else None
+
+    def count_drafts_today(self, now_utc: datetime | None = None) -> int:
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        day_start = now.astimezone(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM drafts WHERE created_at >= ?",
+            (_iso_utc(day_start),),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def fetch_queued_for_drafting(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT j.*, e.result_json AS eval_result_json
+            FROM jobs j
+            LEFT JOIN evaluations e
+              ON e.id = (
+                  SELECT MAX(id) FROM evaluations
+                  WHERE job_id = j.id AND stage = 'stage1'
+              )
+            WHERE j.status = 'queued_draft'
+            ORDER BY COALESCE(j.fit_score, 0) DESC, j.id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def fetch_job_with_eval(self, job_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            """
+            SELECT j.*, e.result_json AS eval_result_json
+            FROM jobs j
+            LEFT JOIN evaluations e
+              ON e.id = (
+                  SELECT MAX(id) FROM evaluations
+                  WHERE job_id = j.id AND stage = 'stage1'
+              )
+            WHERE j.id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_draft_result(
+        self,
+        job_id: int,
+        language: str,
+        model: str,
+        payload_dict: dict[str, Any],
+        cv_pdf_path: str,
+        cl_pdf_path: str,
+        cv_pages: int,
+        cl_pages: int,
+        overflow_warning: bool,
+        now_utc: datetime | None = None,
+    ) -> int:
+        ts = _iso_utc(now_utc or datetime.now(timezone.utc))
+        cur = self.conn.execute(
+            """
+            INSERT INTO drafts (
+                job_id, language, model, payload_json,
+                cv_pdf_path, cl_pdf_path, cv_pages, cl_pages,
+                overflow_warning, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                language,
+                model,
+                json.dumps(payload_dict, ensure_ascii=False),
+                cv_pdf_path,
+                cl_pdf_path,
+                cv_pages,
+                cl_pages,
+                1 if overflow_warning else 0,
+                ts,
+            ),
+        )
+        draft_id = int(cur.lastrowid)
+        self.conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'drafted', attempts = 0, last_error = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (ts, job_id),
+        )
+        self.conn.commit()
+        return draft_id
+
+    def record_draft_failure(
+        self,
+        job_id: int,
+        error_msg: str,
+        max_attempts: int = 2,
+        now_utc: datetime | None = None,
+    ) -> str:
+        ts = _iso_utc(now_utc or datetime.now(timezone.utc))
+        row = self.conn.execute(
+            "SELECT attempts FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        attempts = (int(row["attempts"]) if row is not None else 0) + 1
+        new_status = "shortlisted" if attempts >= max_attempts else "queued_draft"
+        self.conn.execute(
+            """
+            UPDATE jobs
+            SET attempts = ?, last_error = ?, status = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (attempts, error_msg[:1000], new_status, ts, job_id),
+        )
+        self.conn.commit()
+        return new_status
 
     def mark_notified(
         self,
