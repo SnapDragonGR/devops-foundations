@@ -1,4 +1,4 @@
-"""Thin stdlib Telegram Bot API client, HTML cards, and single-chat long-poller."""
+"""Thin stdlib Telegram Bot API client, HTML cards, Prep Packets, and reply-to-render."""
 
 from __future__ import annotations
 
@@ -16,9 +16,12 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+import yaml
+
 from .config import Config
 from .db import JobStore
 from .llm_client import LLMHTTPError, LLMOfflineError, OpenAICompatClient
+from .prep import TELEGRAM_INLINE_PREP_MAX, build_prep_packet
 
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
@@ -100,7 +103,10 @@ class TelegramClient:
             raise TelegramError(f"Telegram {method} invalid JSON: {exc}") from None
 
         if not isinstance(data, dict) or not data.get("ok"):
-            desc = _scrub_token(str(data.get("description") if isinstance(data, dict) else data), self.bot_token)
+            desc = _scrub_token(
+                str(data.get("description") if isinstance(data, dict) else data),
+                self.bot_token,
+            )
             raise TelegramError(f"Telegram {method} refused: {desc[:300]}")
         return data.get("result")
 
@@ -108,7 +114,7 @@ class TelegramClient:
         self,
         text: str,
         reply_markup: dict[str, Any] | None = None,
-        parse_mode: str = "HTML",
+        parse_mode: str | None = "HTML",
         disable_web_page_preview: bool = True,
     ) -> int:
         if not self.allowed_chat_id:
@@ -116,9 +122,10 @@ class TelegramClient:
         payload: dict[str, Any] = {
             "chat_id": self.allowed_chat_id,
             "text": text[:4000],
-            "parse_mode": parse_mode,
             "disable_web_page_preview": disable_web_page_preview,
         }
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         res = self._call("sendMessage", payload)
@@ -152,6 +159,7 @@ class TelegramClient:
         file_path: Path,
         caption: str = "",
         parse_mode: str = "HTML",
+        content_type: str = "application/pdf",
     ) -> int:
         if not self.bot_token:
             raise TelegramError("JOBHUNTER_TG_BOT_TOKEN is not configured")
@@ -180,7 +188,7 @@ class TelegramClient:
         parts.append(
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="document"; filename="{safe_name}"\r\n'
-            f"Content-Type: application/pdf\r\n\r\n".encode("utf-8")
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
             + file_bytes
             + b"\r\n"
         )
@@ -236,14 +244,53 @@ class TelegramClient:
             return int(res["message_id"])
         return 0
 
+    def download_file_text(self, file_id: str, max_bytes: int = 524288) -> str:
+        """Download a small UTF-8 document uploaded to Telegram (e.g. .json reply)."""
+        meta = self._call("getFile", {"file_id": file_id})
+        if not isinstance(meta, dict) or not meta.get("file_path"):
+            raise TelegramError("Telegram getFile returned no file_path")
+        file_path = str(meta["file_path"]).strip()
+        if file_path.startswith("/") or ".." in file_path:
+            raise TelegramError("Telegram getFile returned unsafe file_path")
+
+        url = f"{TELEGRAM_API_BASE}/file/bot{self.bot_token}/{file_path}"
+        req = urllib.request.Request(url, headers={"User-Agent": "job-hunter/0.1"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 30.0)) as resp:
+                raw = resp.read(max_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            finally:
+                exc.close()
+            raise TelegramError(
+                _scrub_token(f"Telegram file download HTTP {exc.code}: {err_body}", self.bot_token)
+            ) from None
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            socket.timeout,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            raise TelegramError(
+                _scrub_token(f"Telegram file download error: {exc}", self.bot_token)
+            ) from None
+
+        if len(raw) > max_bytes:
+            raise TelegramError(f"Uploaded file exceeds {max_bytes} byte limit")
+        return raw.decode("utf-8", errors="replace")
+
     def register_commands(self) -> None:
         self._call(
             "setMyCommands",
             {
                 "commands": [
                     {"command": "status", "description": "DB counts, last runs, and LLM status"},
-                    {"command": "pause", "description": "Hold LLM scoring and drafting"},
-                    {"command": "resume", "description": "Resume LLM scoring and drafting"},
+                    {"command": "prep", "description": "Send Gemini Notebook prep packet for a job ID"},
+                    {"command": "render", "description": "Render PDFs from Gemini JSON for a job ID"},
+                    {"command": "pause", "description": "Hold local-LLM Stage 1 scoring"},
+                    {"command": "resume", "description": "Resume local-LLM Stage 1 scoring"},
                     {"command": "help", "description": "Show available commands"},
                 ]
             },
@@ -261,30 +308,11 @@ class TelegramClient:
 
 
 def job_card_keyboard(job_id: int, status: str = "shortlisted") -> dict[str, Any]:
-    if status == "shortlisted":
+    if status in ("shortlisted", "drafted", "queued_draft"):
         return {
             "inline_keyboard": [
                 [
-                    {"text": "📄 Draft", "callback_data": f"draft:{job_id}"},
-                    {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
-                    {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
-                ]
-            ]
-        }
-    if status == "queued_draft":
-        return {
-            "inline_keyboard": [
-                [
-                    {"text": "⏳ Queued", "callback_data": f"noop:{job_id}"},
-                    {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
-                    {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
-                ]
-            ]
-        }
-    if status == "drafted":
-        return {
-            "inline_keyboard": [
-                [
+                    {"text": "📋 Prep", "callback_data": f"prep:{job_id}"},
                     {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
                     {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
                 ]
@@ -392,6 +420,63 @@ def format_deadline_refresh_ping(job: dict[str, Any]) -> str:
     return msg
 
 
+def _load_baseline_yaml(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"Baseline YAML must be a mapping: {path}")
+    return data
+
+
+def send_prep_for_job(
+    job_id: int,
+    config: Config,
+    store: JobStore,
+    tg: TelegramClient,
+) -> int:
+    """Build and send a Gemini Notebook Prep Packet (inline text or .txt file)."""
+    job_row = store.fetch_job_with_eval(job_id)
+    if job_row is None:
+        return tg.send_message(f"Job #{job_id} not found.")
+
+    eval_raw = job_row.get("eval_result_json")
+    try:
+        eval_data = json.loads(str(eval_raw)) if eval_raw else {}
+    except json.JSONDecodeError:
+        eval_data = {}
+
+    baseline = _load_baseline_yaml(config.baseline_path)
+    packet = build_prep_packet(job_row, eval_data, baseline)
+
+    footer = "\n\n(Reply to this message with Gemini's JSON to render PDFs.)"
+    if len(packet) + len(footer) <= TELEGRAM_INLINE_PREP_MAX:
+        sent_id = tg.send_message(packet + footer, parse_mode=None)
+    else:
+        tmp_path = Path(f"/tmp/prep-job-{job_id}.txt")
+        tmp_path.write_text(packet + "\n", encoding="utf-8")
+        title_esc = html.escape(str(job_row.get("title_raw") or ""))
+        emp_esc = html.escape(str(job_row.get("employer_raw") or ""))
+        caption = (
+            f"<b>Prep packet #{job_id}</b> — {title_esc} ({emp_esc})\n"
+            "Open file, paste into Gemini Notebook, then reply to this message with Gemini's JSON."
+        )
+        try:
+            sent_id = tg.send_document(
+                tmp_path,
+                caption=caption,
+                content_type="text/plain; charset=utf-8",
+            )
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if sent_id > 0:
+        store.set_state(f"prep_msg:{sent_id}", str(job_id))
+    return sent_id
+
+
 def _format_status_text(
     store: JobStore,
     config: Config,
@@ -414,7 +499,7 @@ def _format_status_text(
     lines = [
         "<b>job-hunter status</b>",
         f"Paused: {'yes' if paused else 'no'}",
-        f"LLM: {llm_status}",
+        f"LLM (Stage 1): {llm_status}",
         f"Last ingest: {html.escape(last_ingest)}",
         f"Last drain: {html.escape(last_drain)}",
         "",
@@ -428,12 +513,49 @@ def _format_status_text(
     return "\n".join(lines)
 
 
+def _handle_render_request(
+    job_id: int,
+    raw_json_text: str,
+    config: Config,
+    store: JobStore,
+    tg: TelegramClient,
+    html_renderer: Any = None,
+    pdf_renderer: Any = None,
+) -> None:
+    from .pipeline import RenderValidationError, render_job_from_json
+
+    job_row = store.fetch_job_with_eval(job_id)
+    if job_row is None:
+        tg.send_message(f"Job #{job_id} not found.")
+        return
+
+    baseline = _load_baseline_yaml(config.baseline_path)
+    try:
+        render_job_from_json(
+            config=config,
+            store=store,
+            job_row=job_row,
+            raw_json_text=raw_json_text,
+            baseline=baseline,
+            tg=tg,
+            html_renderer=html_renderer,
+            pdf_renderer=pdf_renderer,
+        )
+    except RenderValidationError as exc:
+        err_lines = "\n".join(f"• {html.escape(e[:240])}" for e in exc.errors[:8])
+        tg.send_message(
+            f"<b>Could not render #{job_id}</b> — fix these errors in Gemini and resend:\n{err_lines}"
+        )
+
+
 def handle_update(
     update: dict[str, Any],
     store: JobStore,
     tg: TelegramClient,
     config: Config,
     llm_client: OpenAICompatClient | None = None,
+    html_renderer: Any = None,
+    pdf_renderer: Any = None,
 ) -> bool:
     """Handle one Telegram update; returns True if authorized & processed."""
     allowed = str(config.tg_chat_id).strip()
@@ -451,25 +573,13 @@ def handle_update(
         raw_data = str(cb.get("data") or "")
         msg_id = msg.get("message_id")
         parts = raw_data.split(":")
-        if len(parts) == 2 and parts[0] == "draft" and parts[1].isdigit():
+
+        if len(parts) == 2 and parts[0] == "prep" and parts[1].isdigit():
             job_id = int(parts[1])
-            updated = store.queue_draft(job_id)
-            if updated is None:
-                tg.answer_callback_query(cb_id, f"Job #{job_id} not found")
-                return True
-            tg.answer_callback_query(cb_id, "Queued — drafts on next drain (<= 30m)")
-            if isinstance(msg_id, int):
-                try:
-                    tg.edit_message_reply_markup(
-                        msg_id,
-                        job_card_keyboard(job_id, "queued_draft"),
-                    )
-                except TelegramError:
-                    pass
+            tg.answer_callback_query(cb_id, f"Sending Gemini Prep Packet for #{job_id}...")
+            send_prep_for_job(job_id, config, store, tg)
             return True
-        if len(parts) == 2 and parts[0] == "noop" and parts[1].isdigit():
-            tg.answer_callback_query(cb_id, "Already queued — drafts on next drain (<= 30m)")
-            return True
+
         if len(parts) == 3 and parts[0] == "mark" and parts[1].isdigit():
             job_id = int(parts[1])
             target_status = parts[2]
@@ -500,28 +610,74 @@ def handle_update(
     if str(chat.get("id", "")) != allowed:
         return False
 
+    doc = message.get("document") if isinstance(message.get("document"), dict) else None
     text = str(message.get("text") or "").strip()
-    if not text.startswith("/"):
+    caption = str(message.get("caption") or "").strip()
+    combined_cmd_src = caption if doc else text
+
+    # Check direct reply to a Prep Packet message (text or .json/.txt document).
+    reply_msg = message.get("reply_to_message")
+    reply_job_id: int | None = None
+    if isinstance(reply_msg, dict) and isinstance(reply_msg.get("message_id"), int):
+        mapped = store.get_state(f"prep_msg:{reply_msg['message_id']}")
+        if mapped and mapped.isdigit():
+            reply_job_id = int(mapped)
+
+    if reply_job_id is not None and not combined_cmd_src.startswith("/"):
+        raw_payload = tg.download_file_text(str(doc["file_id"])) if (doc and doc.get("file_id")) else text
+        if raw_payload.strip():
+            _handle_render_request(
+                reply_job_id, raw_payload, config, store, tg,
+                html_renderer=html_renderer, pdf_renderer=pdf_renderer,
+            )
         return True
 
-    cmd = text.split()[0].split("@", 1)[0].lower()
+    if not combined_cmd_src.startswith("/"):
+        return True
+
+    tokens = combined_cmd_src.split(None, 2)
+    cmd = tokens[0].split("@", 1)[0].lower()
+
     if cmd == "/status":
         tg.send_message(_format_status_text(store, config, llm_client))
+    elif cmd == "/prep":
+        if len(tokens) < 2 or not tokens[1].isdigit():
+            tg.send_message("Usage: /prep <job_id>")
+        else:
+            send_prep_for_job(int(tokens[1]), config, store, tg)
+    elif cmd == "/render":
+        if len(tokens) < 2 or not tokens[1].isdigit():
+            tg.send_message("Usage: /render <job_id> followed by Gemini JSON (or upload a .json file with caption /render <job_id>).")
+        else:
+            job_id = int(tokens[1])
+            if doc and doc.get("file_id"):
+                raw_payload = tg.download_file_text(str(doc["file_id"]))
+            elif len(tokens) >= 3:
+                raw_payload = tokens[2]
+            else:
+                tg.send_message("Attach a .json file or paste the JSON after /render <job_id>.")
+                return True
+            _handle_render_request(
+                job_id, raw_payload, config, store, tg,
+                html_renderer=html_renderer, pdf_renderer=pdf_renderer,
+            )
     elif cmd == "/pause":
         store.set_state("paused", "1")
-        tg.send_message("Drain paused. Ingest still collects ads; send /resume to continue scoring.")
+        tg.send_message("Stage 1 scoring paused. Ingest still collects ads; send /resume to continue.")
     elif cmd == "/resume":
         store.set_state("paused", "0")
-        tg.send_message("Drain resumed. Queued jobs will score on the next drain run.")
+        tg.send_message("Stage 1 scoring resumed. Queued jobs will score on the next drain run.")
     elif cmd in ("/start", "/help"):
         tg.send_message(
             "<b>job-hunter commands</b>\n"
             "/status — DB counts, last runs, LLM status\n"
-            "/pause — hold LLM scoring\n"
-            "/resume — resume LLM scoring"
+            "/prep &lt;id&gt; — send Gemini Notebook Prep Packet\n"
+            "/render &lt;id&gt; &lt;json&gt; — render PDFs (or just reply to a Prep Packet)\n"
+            "/pause — hold Stage 1 scoring\n"
+            "/resume — resume Stage 1 scoring"
         )
     else:
-        tg.send_message("Unknown command. Try /status, /pause, or /resume.")
+        tg.send_message("Unknown command. Try /status, /prep, /render, /pause, or /resume.")
     return True
 
 

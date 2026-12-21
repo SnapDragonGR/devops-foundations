@@ -1,4 +1,4 @@
-"""Orchestration for locked ingest, resilient per-job drain, and Telegram delivery."""
+"""Orchestration for Stage 1 scoring/notifications and Gemini Notebook JSON PDF rendering."""
 
 from __future__ import annotations
 
@@ -20,13 +20,8 @@ from .jobtech import JobTechAdapter
 from .llm_client import LLMHTTPError, LLMOfflineError, OpenAICompatClient
 from .models import FilterResult, JobAd, ValidationResult
 from .prefilter import prefilter_ad
-from .prompts import (
-    build_repair_messages,
-    build_shorten_messages,
-    build_stage1_messages,
-    build_stage2_messages,
-)
-from .renderer import RenderBundleResult, render_application_bundle, write_bundle_artifacts
+from .prompts import build_repair_messages, build_stage1_messages
+from .renderer import render_application_bundle, write_bundle_artifacts
 from .sources import SourceAdapter
 from .telegram import (
     TelegramClient,
@@ -35,7 +30,7 @@ from .telegram import (
     format_job_card,
     job_card_keyboard,
 )
-from .validator import validate_stage1, validate_stage2
+from .validator import validate_render_payload, validate_stage1
 
 
 PROMPT_VERSION_STAGE1 = "stage1-v2"
@@ -43,6 +38,14 @@ PROMPT_VERSION_STAGE1 = "stage1-v2"
 
 class LockBusyError(RuntimeError):
     """Raised when another ingest or drain process already holds the lock."""
+
+
+class RenderValidationError(ValueError):
+    """Raised when pasted Gemini Notebook JSON fails hard validation checks."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = list(errors)
+        super().__init__("; ".join(self.errors))
 
 
 @contextmanager
@@ -151,8 +154,16 @@ def _score_job_stage1(
     )
     val2 = validate_stage1(resp2.content, baseline)
     total_latency = round(total_latency + resp2.latency_s, 3)
-    p_tok = (prompt_tokens or 0) + (resp2.prompt_tokens or 0) if (prompt_tokens is not None or resp2.prompt_tokens is not None) else None
-    c_tok = (completion_tokens or 0) + (resp2.completion_tokens or 0) if (completion_tokens is not None or resp2.completion_tokens is not None) else None
+    p_tok = (
+        (prompt_tokens or 0) + (resp2.prompt_tokens or 0)
+        if (prompt_tokens is not None or resp2.prompt_tokens is not None)
+        else None
+    )
+    c_tok = (
+        (completion_tokens or 0) + (resp2.completion_tokens or 0)
+        if (completion_tokens is not None or resp2.completion_tokens is not None)
+        else None
+    )
     return val2, total_latency, p_tok, c_tok, resp2.model or used_model
 
 
@@ -224,6 +235,97 @@ def _deliver_notifications(
     return notified, deadline_pings
 
 
+def render_job_from_json(
+    config: Config,
+    store: JobStore,
+    job_row: dict[str, Any],
+    raw_json_text: str,
+    baseline: dict[str, Any],
+    tg: TelegramClient | None = None,
+    now_utc: datetime | None = None,
+    html_renderer: Callable[[str, dict[str, Any]], str] | None = None,
+    pdf_renderer: Callable[[str], tuple[bytes, int]] | None = None,
+) -> dict[str, Any]:
+    """Validate Gemini Notebook diff JSON, render monochrome A4 PDFs, store & send."""
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    val = validate_render_payload(raw_json_text, baseline)
+    if not val.ok or val.data is None:
+        raise RenderValidationError(val.errors)
+
+    tailored = val.data
+    job_id = int(job_row["id"])
+    lang = str(tailored["language"])
+    bundle = render_application_bundle(
+        baseline=baseline,
+        tailored=tailored,
+        job=job_row,
+        lang=lang,
+        today_iso=now.date().isoformat(),
+        html_renderer=html_renderer,
+        pdf_renderer=pdf_renderer,
+    )
+
+    paths = write_bundle_artifacts(config.artifacts_dir, job_row, tailored, bundle)
+    draft_id = store.record_draft_result(
+        job_id=job_id,
+        language=lang,
+        model="gemini-notebook",
+        payload_dict=tailored,
+        cv_pdf_path=str(paths["cv_pdf"]),
+        cl_pdf_path=str(paths["cl_pdf"]),
+        cv_pages=bundle.cv_pages,
+        cl_pages=bundle.cl_pages,
+        overflow_warning=bundle.overflow,
+        now_utc=now,
+    )
+
+    if tg is not None:
+        title_esc = html.escape(str(job_row.get("title_raw") or ""))
+        emp_esc = html.escape(str(job_row.get("employer_raw") or ""))
+        lang_up = lang.upper()
+        notes: list[str] = []
+        if bundle.overflow:
+            notes.append("⚠️ Page overflow — review before sending")
+        if val.warnings:
+            notes.append("Notes: " + "; ".join(html.escape(w) for w in val.warnings[:3]))
+        extra = ("\n" + "\n".join(notes)) if notes else ""
+
+        cv_cap = f"<b>CV #{job_id} ({lang_up}, {bundle.cv_pages}/2p)</b> — {title_esc} ({emp_esc}){extra}"
+        cl_cap = f"<b>Cover Letter #{job_id} ({lang_up}, {bundle.cl_pages}/1p)</b> — {title_esc} ({emp_esc})"
+        if bundle.overflow:
+            cl_cap += "\n⚠️ Page overflow — review before sending"
+        try:
+            tg.send_document(paths["cv_pdf"], caption=cv_cap)
+            tg.send_document(paths["cl_pdf"], caption=cl_cap)
+            tg_msg_id = job_row.get("tg_message_id")
+            if isinstance(tg_msg_id, int) and tg_msg_id > 0:
+                tg.edit_message_reply_markup(
+                    tg_msg_id,
+                    job_card_keyboard(job_id, "drafted"),
+                )
+        except TelegramError as exc:
+            print(f"send rendered PDFs #{job_id} failed: {exc}", file=sys.stderr, flush=True)
+
+    return {
+        "draft_id": draft_id,
+        "job_id": job_id,
+        "language": lang,
+        "include_gpa": bool(tailored.get("include_gpa", False)),
+        "cv_pages": bundle.cv_pages,
+        "cv_compact": bundle.cv_compact,
+        "cl_pages": bundle.cl_pages,
+        "cl_compact": bundle.cl_compact,
+        "overflow": bundle.overflow,
+        "warnings": val.warnings,
+        "dir": str(paths["dir"]),
+        "cv_pdf": str(paths["cv_pdf"]),
+        "cl_pdf": str(paths["cl_pdf"]),
+    }
+
+
 def run_ingest(
     config: Config,
     store: JobStore,
@@ -273,205 +375,14 @@ def run_ingest(
     return stats
 
 
-def _draft_job_stage2(
-    client: OpenAICompatClient,
-    model: str,
-    job_row: dict[str, Any],
-    ad: JobAd,
-    eval_data: dict[str, Any],
-    baseline: dict[str, Any],
-    enable_thinking: bool,
-    read_timeout: float,
-    today_iso: str,
-    html_renderer: Callable[[str, dict[str, Any]], str] | None = None,
-    pdf_renderer: Callable[[str], tuple[bytes, int]] | None = None,
-) -> tuple[dict[str, Any], RenderBundleResult, str]:
-    target_lang = str(eval_data.get("ad_language") or job_row.get("ad_language") or "en")
-    if target_lang not in ("en", "sv"):
-        target_lang = "en"
-
-    msgs = build_stage2_messages(ad, baseline, target_lang, eval_data)
-    think_arg: bool | None = False if not enable_thinking else None
-    max_tokens = 2048 if not enable_thinking else 4096
-
-    resp1 = client.chat_json(
-        messages=msgs,
-        model=model,
-        max_tokens=max_tokens,
-        temperature=0.2,
-        read_timeout=read_timeout,
-        enable_thinking=think_arg,
-    )
-    val = validate_stage2(resp1.content, baseline, target_lang)
-    used_model = resp1.model
-    raw_for_shorten = resp1.content
-
-    if not val.ok:
-        repair_msgs = build_repair_messages(msgs, resp1.content, val.errors)
-        resp2 = client.chat_json(
-            messages=repair_msgs,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=0.1,
-            read_timeout=read_timeout,
-            enable_thinking=think_arg,
-        )
-        val = validate_stage2(resp2.content, baseline, target_lang)
-        used_model = resp2.model or used_model
-        raw_for_shorten = resp2.content
-
-    if not val.ok or val.data is None:
-        raise ValueError(f"Stage 2 validation failed: {'; '.join(val.errors)}")
-
-    data = val.data
-    bundle = render_application_bundle(
-        baseline=baseline,
-        tailored=data,
-        job=job_row,
-        lang=target_lang,
-        today_iso=today_iso,
-        html_renderer=html_renderer,
-        pdf_renderer=pdf_renderer,
-    )
-
-    # Layer 3: 1 automatic shorten retry if .compact CSS still overflows A4 budgets.
-    if bundle.overflow:
-        shorten_msgs = build_shorten_messages(msgs, raw_for_shorten, bundle.cv_pages, bundle.cl_pages)
-        try:
-            resp_s = client.chat_json(
-                messages=shorten_msgs,
-                model=model,
-                max_tokens=max_tokens,
-                temperature=0.1,
-                read_timeout=read_timeout,
-                enable_thinking=think_arg,
-            )
-            val_s = validate_stage2(resp_s.content, baseline, target_lang)
-            if val_s.ok and val_s.data is not None:
-                bundle_s = render_application_bundle(
-                    baseline=baseline,
-                    tailored=val_s.data,
-                    job=job_row,
-                    lang=target_lang,
-                    today_iso=today_iso,
-                    html_renderer=html_renderer,
-                    pdf_renderer=pdf_renderer,
-                )
-                prev_total = bundle.cv_pages + bundle.cl_pages
-                new_total = bundle_s.cv_pages + bundle_s.cl_pages
-                if (not bundle_s.overflow) or (new_total < prev_total):
-                    data = val_s.data
-                    bundle = bundle_s
-                    used_model = resp_s.model or used_model
-        except LLMHTTPError as exc:
-            print(f"shorten retry HTTP error (keeping initial PDF): {exc}", file=sys.stderr, flush=True)
-
-    return data, bundle, used_model
-
-
-def draft_single_job(
-    config: Config,
-    store: JobStore,
-    job_row: dict[str, Any],
-    llm_client: OpenAICompatClient,
-    model: str,
-    baseline: dict[str, Any],
-    tg: TelegramClient | None = None,
-    now_utc: datetime | None = None,
-    html_renderer: Callable[[str, dict[str, Any]], str] | None = None,
-    pdf_renderer: Callable[[str], tuple[bytes, int]] | None = None,
-) -> dict[str, Any]:
-    """Run Stage 2 tailoring, render PDFs, persist draft row, and optionally send via Telegram."""
-    now = now_utc or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-
-    job_id = int(job_row["id"])
-    ad, _filt = _row_to_ad_and_filter(job_row)
-    eval_raw = job_row.get("eval_result_json")
-    try:
-        eval_data = json.loads(str(eval_raw)) if eval_raw else {}
-    except json.JSONDecodeError:
-        eval_data = {}
-
-    tailored, bundle, used_model = _draft_job_stage2(
-        client=llm_client,
-        model=model,
-        job_row=job_row,
-        ad=ad,
-        eval_data=eval_data,
-        baseline=baseline,
-        enable_thinking=config.llm_enable_thinking,
-        read_timeout=config.llm_read_timeout,
-        today_iso=now.date().isoformat(),
-        html_renderer=html_renderer,
-        pdf_renderer=pdf_renderer,
-    )
-
-    paths = write_bundle_artifacts(config.artifacts_dir, job_row, tailored, bundle)
-    draft_id = store.record_draft_result(
-        job_id=job_id,
-        language=str(tailored["language"]),
-        model=used_model,
-        payload_dict=tailored,
-        cv_pdf_path=str(paths["cv_pdf"]),
-        cl_pdf_path=str(paths["cl_pdf"]),
-        cv_pages=bundle.cv_pages,
-        cl_pages=bundle.cl_pages,
-        overflow_warning=bundle.overflow,
-        now_utc=now,
-    )
-
-    if tg is not None:
-        title_esc = html.escape(str(job_row.get("title_raw") or ""))
-        emp_esc = html.escape(str(job_row.get("employer_raw") or ""))
-        lang_up = str(tailored["language"]).upper()
-        warn_line = (
-            "\n⚠️ Page overflow — review before sending"
-            if bundle.overflow
-            else ""
-        )
-        cv_cap = (
-            f"<b>CV #{job_id} ({lang_up}, {bundle.cv_pages}/2p)</b> — "
-            f"{title_esc} ({emp_esc}){warn_line}"
-        )
-        cl_cap = (
-            f"<b>Cover Letter #{job_id} ({lang_up}, {bundle.cl_pages}/1p)</b> — "
-            f"{title_esc} ({emp_esc}){warn_line}"
-        )
-        try:
-            tg.send_document(paths["cv_pdf"], caption=cv_cap)
-            tg.send_document(paths["cl_pdf"], caption=cl_cap)
-            tg_msg_id = job_row.get("tg_message_id")
-            if isinstance(tg_msg_id, int) and tg_msg_id > 0:
-                tg.edit_message_reply_markup(
-                    tg_msg_id,
-                    job_card_keyboard(job_id, "drafted"),
-                )
-        except TelegramError as exc:
-            print(f"send draft PDFs #{job_id} failed: {exc}", file=sys.stderr, flush=True)
-
-    return {
-        "draft_id": draft_id,
-        "job_id": job_id,
-        "language": tailored["language"],
-        "cv_pages": bundle.cv_pages,
-        "cl_pages": bundle.cl_pages,
-        "overflow": bundle.overflow,
-        "dir": str(paths["dir"]),
-    }
-
-
 def run_drain(
     config: Config,
     store: JobStore,
     llm_client: OpenAICompatClient | None = None,
     tg: TelegramClient | None = None,
     now_utc: datetime | None = None,
-    html_renderer: Callable[[str, dict[str, Any]], str] | None = None,
-    pdf_renderer: Callable[[str], tuple[bytes, int]] | None = None,
 ) -> dict[str, Any]:
-    """Drain queued_score and queued_draft jobs one-by-one and deliver Telegram updates."""
+    """Run Stage 1 local-Qwen scoring and deliver shortlisted Telegram lead cards."""
     now = now_utc or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -484,9 +395,6 @@ def run_drain(
         "shortlisted": 0,
         "low_score": 0,
         "failed": 0,
-        "auto_draft_queued": 0,
-        "drafted": 0,
-        "draft_failed": 0,
         "notified": 0,
         "deadline_pings": 0,
         "stale_alert_sent": False,
@@ -497,14 +405,9 @@ def run_drain(
             summary["paused"] = True
             return summary
 
-        client = llm_client or OpenAICompatClient(config.llm_base_url, config.llm_api_key)
-        resolved_model: str | None = None
-        baseline: dict[str, Any] | None = None
-
-        def _ensure_llm() -> tuple[str, dict[str, Any]] | None:
-            nonlocal resolved_model, baseline
-            if resolved_model is not None and baseline is not None:
-                return resolved_model, baseline
+        queued = store.fetch_queued_for_scoring(limit=config.drain_batch_limit)
+        if queued:
+            client = llm_client or OpenAICompatClient(config.llm_base_url, config.llm_api_key)
             try:
                 models = client.probe(timeout=config.llm_probe_timeout)
             except LLMOfflineError:
@@ -512,26 +415,17 @@ def run_drain(
                 summary["stale_alert_sent"] = _maybe_send_stale_queue_alert(
                     config, store, tg, now
                 )
-                return None
+                models = None
             except LLMHTTPError as exc:
                 print(f"drain probe HTTP error: {exc}", file=sys.stderr, flush=True)
                 summary["offline"] = True
-                return None
-            model = config.llm_model or (models[0] if models else "")
-            if not model:
-                raise RuntimeError("No LLM model configured and /v1/models returned empty list")
-            resolved_model = model
-            baseline = _load_baseline(config.baseline_path)
-            return resolved_model, baseline
+                models = None
 
-        # Phase A: Stage 1 scoring.
-        queued = store.fetch_queued_for_scoring(limit=config.drain_batch_limit)
-        if queued:
-            ready = _ensure_llm()
-            if ready is not None:
-                model, base = ready
-                drafts_today = store.count_drafts_today(now)
-                auto_queued_this_run = 0
+            if models is not None:
+                model = config.llm_model or (models[0] if models else "")
+                if not model:
+                    raise RuntimeError("No LLM model configured and /v1/models returned empty list")
+                baseline = _load_baseline(config.baseline_path)
 
                 for row in queued:
                     job_id = int(row["id"])
@@ -542,7 +436,7 @@ def run_drain(
                             model=model,
                             ad=ad,
                             filt=filt,
-                            baseline=base,
+                            baseline=baseline,
                             enable_thinking=config.llm_enable_thinking,
                             read_timeout=config.llm_read_timeout,
                         )
@@ -576,14 +470,6 @@ def run_drain(
                         summary["scored"] += 1
                         if new_status == "shortlisted":
                             summary["shortlisted"] += 1
-                            score_val = int(val.data["fit_score"])
-                            if (
-                                score_val >= config.auto_draft_min_score
-                                and (drafts_today + auto_queued_this_run) < config.auto_draft_daily_cap
-                            ):
-                                store.queue_draft(job_id, now_utc=now)
-                                auto_queued_this_run += 1
-                                summary["auto_draft_queued"] += 1
                         else:
                             summary["low_score"] += 1
                     else:
@@ -595,46 +481,9 @@ def run_drain(
                         )
                         summary["failed"] += 1
 
-        # Deliver cards for shortlisted & auto-queued jobs before Phase B so msg_id is saved.
         notified, deadline_pings = _deliver_notifications(store, tg, now)
         summary["notified"] = notified
         summary["deadline_pings"] = deadline_pings
-
-        # Phase B: Stage 2 tailoring & PDF rendering.
-        queued_drafts = store.fetch_queued_for_drafting()
-        if queued_drafts and not summary["offline"] and not summary["interrupted"]:
-            ready = _ensure_llm()
-            if ready is not None:
-                model, base = ready
-                for job_row in queued_drafts:
-                    job_id = int(job_row["id"])
-                    try:
-                        draft_single_job(
-                            config=config,
-                            store=store,
-                            job_row=job_row,
-                            llm_client=client,
-                            model=model,
-                            baseline=base,
-                            tg=tg,
-                            now_utc=now,
-                            html_renderer=html_renderer,
-                            pdf_renderer=pdf_renderer,
-                        )
-                        summary["drafted"] += 1
-                    except LLMOfflineError as exc:
-                        print(f"drain LLM went offline during draft: {exc}", file=sys.stderr, flush=True)
-                        summary["interrupted"] = True
-                        break
-                    except (LLMHTTPError, ValueError) as exc:
-                        store.record_draft_failure(
-                            job_id,
-                            str(exc),
-                            max_attempts=config.max_draft_attempts,
-                            now_utc=now,
-                        )
-                        summary["draft_failed"] += 1
-
         store.set_state("last_drain_at", now.isoformat(timespec="seconds"), now_utc=now)
 
     return summary

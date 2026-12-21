@@ -222,6 +222,49 @@ def _build_skill_groups(
     return groups_out
 
 
+def _resolve_bullet_map(
+    baseline: dict[str, Any],
+    tailored: dict[str, Any],
+    use_lang: str,
+) -> dict[str, str]:
+    """Resolve final bullet text per fact_id supporting diff mode and legacy mode."""
+    fact_defaults: dict[str, str] = {}
+    for section_key in ("experience", "projects"):
+        for entry in baseline.get(section_key) or []:
+            for fact in entry.get("facts") or []:
+                fid = str(fact.get("fact_id") or "").strip()
+                txt = str(
+                    fact.get(f"text_{use_lang}") or fact.get("text_en") or ""
+                ).strip()
+                if fid and txt:
+                    fact_defaults[fid] = txt
+
+    # Legacy mode: explicit tailored_bullets list without include_fact_ids.
+    if "include_fact_ids" not in tailored and tailored.get("tailored_bullets"):
+        return _bullet_map_by_fact_id(tailored)
+
+    raw_include = tailored.get("include_fact_ids")
+    if isinstance(raw_include, list):
+        include_ids = [
+            str(fid).strip()
+            for fid in raw_include
+            if str(fid).strip() in fact_defaults
+        ]
+    else:
+        include_ids = list(fact_defaults.keys())
+
+    raw_overrides = tailored.get("bullet_overrides")
+    overrides: dict[str, str] = {}
+    if isinstance(raw_overrides, dict):
+        for k, v in raw_overrides.items():
+            fk = str(k).strip()
+            tv = str(v).strip()
+            if fk in fact_defaults and tv:
+                overrides[fk] = tv
+
+    return {fid: overrides.get(fid, fact_defaults[fid]) for fid in include_ids}
+
+
 def build_cv_context(
     baseline: dict[str, Any],
     tailored: dict[str, Any],
@@ -231,8 +274,24 @@ def build_cv_context(
     """Assemble locked-facts CV template context matching Gleb's monochrome layout."""
     use_lang = "sv" if lang == "sv" else "en"
     labels = LABELS[use_lang]
-    bullets_by_fid = _bullet_map_by_fact_id(tailored)
-    selected_skills = [str(s) for s in (tailored.get("selected_skills") or [])]
+    bullets_by_fid = _resolve_bullet_map(baseline, tailored, use_lang)
+    include_gpa = bool(tailored.get("include_gpa", False))
+
+    raw_priority = (
+        tailored.get("prioritize_skills")
+        or tailored.get("selected_skills")
+        or []
+    )
+    allowed_map = {
+        str(s).strip().lower(): str(s).strip()
+        for s in (baseline.get("allowed_skills") or [])
+        if str(s).strip()
+    }
+    selected_skills = [
+        allowed_map[str(s).strip().lower()]
+        for s in raw_priority
+        if str(s).strip().lower() in allowed_map
+    ] if allowed_map else [str(s) for s in raw_priority]
 
     education_entries: list[dict[str, Any]] = []
     for edu in baseline.get("education") or []:
@@ -242,14 +301,15 @@ def build_cv_context(
         header_line = " | ".join(p for p in (program, institution, period) if p)
 
         bullets: list[str] = []
-        meta_parts: list[str] = []
-        if edu.get("credits"):
-            meta_parts.append(str(edu["credits"]))
-        if edu.get("gpa"):
-            gpa_label = "betygssnitt" if use_lang == "sv" else "GPA"
-            meta_parts.append(f"{gpa_label}: {edu['gpa']}")
-        if meta_parts:
-            bullets.append(", ".join(meta_parts) + ".")
+        if include_gpa:
+            meta_parts: list[str] = []
+            if edu.get("credits"):
+                meta_parts.append(str(edu["credits"]))
+            if edu.get("gpa"):
+                gpa_label = "betygssnitt" if use_lang == "sv" else "GPA"
+                meta_parts.append(f"{gpa_label}: {edu['gpa']}")
+            if meta_parts:
+                bullets.append(", ".join(meta_parts) + ".")
         cw = edu.get("coursework") or []
         if isinstance(cw, list) and cw:
             cw_str = ", ".join(str(x).strip() for x in cw if str(x).strip())

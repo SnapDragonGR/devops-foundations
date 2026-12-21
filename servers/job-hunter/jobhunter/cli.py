@@ -1,4 +1,4 @@
-"""CLI entrypoint for ingest, drain, bot, status, list, mark, pause, and resume."""
+"""CLI entrypoint for ingest, drain, bot, prep, render, render-smoke, status, list, mark."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ import yaml
 from .config import load_config
 from .db import HUMAN_MARKABLE_STATUSES, JobStore
 from .llm_client import LLMHTTPError, LLMOfflineError, OpenAICompatClient
-from .pipeline import LockBusyError, draft_single_job, run_drain, run_ingest
+from .pipeline import LockBusyError, RenderValidationError, render_job_from_json, run_drain, run_ingest
+from .prep import build_prep_packet
 from .renderer import render_application_bundle, write_bundle_artifacts
 from .telegram import TelegramClient, run_bot_loop
 
@@ -29,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("ingest", help="Fetch JobTech ads, pre-filter at 0 tokens, and upsert to SQLite")
-    sub.add_parser("drain", help="Score queued jobs via LLM and send Telegram cards")
+    sub.add_parser("drain", help="Run Stage 1 local-Qwen scoring and send Telegram lead cards")
     sub.add_parser("bot", help="Run outbound Telegram long-polling bot")
 
     p_status = sub.add_parser("status", help="Show pipeline counts and timestamps")
@@ -43,30 +44,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument("job_id", type=int, help="Canonical job ID")
     p_mark.add_argument("status", choices=sorted(HUMAN_MARKABLE_STATUSES))
 
-    p_draft = sub.add_parser("draft", help="Queue a job for drafting or run Stage 2 immediately")
-    p_draft.add_argument("job_id", type=int, help="Canonical job ID")
-    p_draft.add_argument("--now", action="store_true", help="Draft immediately instead of queueing")
+    p_prep = sub.add_parser("prep", help="Print a Gemini Notebook Prep Packet for a job ID")
+    p_prep.add_argument("job_id", type=int, help="Canonical job ID")
+    p_prep.add_argument("--out", default=None, help="Optional output file path")
+
+    p_render = sub.add_parser("render", help="Render monochrome A4 PDFs from Gemini diff JSON")
+    p_render.add_argument("job_id", type=int, help="Canonical job ID")
+    src = p_render.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", default=None, help="Path to JSON file")
+    src.add_argument("--stdin", action="store_true", help="Read JSON from stdin")
+    p_render.add_argument("--no-telegram", action="store_true", help="Skip sending PDFs to Telegram")
 
     p_smoke = sub.add_parser("render-smoke", help="Render EN+SV smoke-test PDFs via Jinja2+WeasyPrint")
     p_smoke.add_argument("--baseline", default=None, help="Override baseline YAML path")
     p_smoke.add_argument("--out-dir", default="/tmp/jobhunter-render-smoke", help="Output directory")
 
-    sub.add_parser("pause", help="Pause LLM scoring during drain")
-    sub.add_parser("resume", help="Resume LLM scoring during drain")
+    sub.add_parser("pause", help="Pause Stage 1 scoring during drain")
+    sub.add_parser("resume", help="Resume Stage 1 scoring during drain")
     return parser
 
 
-def _build_synthetic_tailored(baseline: dict, lang: str) -> dict:
-    skills = [str(s) for s in (baseline.get("allowed_skills") or [])[:8]]
-    bullets: list[dict[str, str]] = []
+def _build_synthetic_diff(baseline: dict, lang: str) -> dict:
+    prio_skills = [str(s) for s in (baseline.get("allowed_skills") or [])[:6]]
+    inc_ids: list[str] = []
     for section in ("experience", "projects"):
         for entry in baseline.get(section) or []:
             for fact in entry.get("facts") or []:
                 fid = str(fact.get("fact_id") or "").strip()
-                key = "text_sv" if lang == "sv" else "text_en"
-                txt = str(fact.get(key) or fact.get("text_en") or "").strip()
-                if fid and txt and len(bullets) < 6:
-                    bullets.append({"fact_id": fid, "text": txt[:150]})
+                if fid and len(inc_ids) < 10:
+                    inc_ids.append(fid)
     if lang == "sv":
         summary = (
             "Sistaårsstudent i mjukvaruteknik med praktisk erfarenhet av Linux, Docker, "
@@ -94,7 +100,7 @@ def _build_synthetic_tailored(baseline: dict, lang: str) -> dict:
         paras = [
             (
                 "I am applying for the Junior Linux Operations role while completing my degree "
-                "at Linnaeus University (expected May 2027). I am an EU Long-Term Resident with "
+                "at Linnaeus University, expected May 2027. I am an EU Long-Term Resident with "
                 "a B driving license and open to relocating across Sweden."
             ),
             (
@@ -109,9 +115,11 @@ def _build_synthetic_tailored(baseline: dict, lang: str) -> dict:
         ]
     return {
         "language": lang,
+        "include_gpa": False,
         "cv_summary": summary,
-        "selected_skills": skills,
-        "tailored_bullets": bullets,
+        "prioritize_skills": prio_skills,
+        "include_fact_ids": inc_ids,
+        "bullet_overrides": {},
         "cover_letter_paragraphs": paras,
     }
 
@@ -123,7 +131,7 @@ def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
     report: dict[str, object] = {}
     ok = True
     for idx, lang in enumerate(("en", "sv"), start=1):
-        tailored = _build_synthetic_tailored(baseline, lang)
+        tailored = _build_synthetic_diff(baseline, lang)
         job = {
             "id": idx,
             "employer_raw": "Smoke Test AB",
@@ -134,10 +142,12 @@ def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
         paths = write_bundle_artifacts(out_dir, job, tailored, bundle)
         cv_magic = bundle.cv_pdf[:5] == b"%PDF-"
         cl_magic = bundle.cl_pdf[:5] == b"%PDF-"
-        lang_ok = cv_magic and cl_magic and bundle.cv_pages <= 2 and bundle.cl_pages == 1
+        gpa_omitted = ("3.47" not in bundle.cv_html) and ("ECTS" not in bundle.cv_html)
+        lang_ok = cv_magic and cl_magic and gpa_omitted and bundle.cv_pages <= 2 and bundle.cl_pages == 1
         ok = ok and lang_ok
         report[lang] = {
             "ok": lang_ok,
+            "gpa_omitted": gpa_omitted,
             "cv_pages": bundle.cv_pages,
             "cv_compact": bundle.cv_compact,
             "cl_pages": bundle.cl_pages,
@@ -151,6 +161,10 @@ def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config = load_config()
+
+    if args.command == "render-smoke":
+        b_path = Path(args.baseline) if args.baseline else config.baseline_path
+        return _run_render_smoke(b_path, Path(args.out_dir))
 
     try:
         with JobStore(config.db_path) as store:
@@ -209,39 +223,51 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 return 0
 
-            if args.command == "render-smoke":
-                b_path = Path(args.baseline) if args.baseline else config.baseline_path
-                return _run_render_smoke(b_path, Path(args.out_dir))
-
-            if args.command == "draft":
-                if not args.now:
-                    updated = store.queue_draft(args.job_id)
-                    if updated is None:
-                        print(f"Job #{args.job_id} not found", file=sys.stderr)
-                        return 1
-                    print(f"Queued #{args.job_id} for drafting")
-                    return 0
+            if args.command == "prep":
                 job_row = store.fetch_job_with_eval(args.job_id)
                 if job_row is None:
                     print(f"Job #{args.job_id} not found", file=sys.stderr)
                     return 1
-                client = OpenAICompatClient(config.llm_base_url, config.llm_api_key)
-                models = client.probe(timeout=config.llm_probe_timeout)
-                model = config.llm_model or (models[0] if models else "")
-                if not model:
-                    print("No LLM model available", file=sys.stderr)
-                    return 2
+                eval_raw = job_row.get("eval_result_json")
+                try:
+                    eval_data = json.loads(str(eval_raw)) if eval_raw else {}
+                except json.JSONDecodeError:
+                    eval_data = {}
                 with config.baseline_path.open("r", encoding="utf-8") as fh:
                     baseline = yaml.safe_load(fh)
-                res = draft_single_job(
-                    config=config,
-                    store=store,
-                    job_row=job_row,
-                    llm_client=client,
-                    model=model,
-                    baseline=baseline,
-                    tg=_optional_tg(config),
+                packet = build_prep_packet(job_row, eval_data, baseline)
+                if args.out:
+                    Path(args.out).write_text(packet + "\n", encoding="utf-8")
+                    print(f"Wrote prep packet to {args.out}")
+                else:
+                    print(packet)
+                return 0
+
+            if args.command == "render":
+                job_row = store.fetch_job_with_eval(args.job_id)
+                if job_row is None:
+                    print(f"Job #{args.job_id} not found", file=sys.stderr)
+                    return 1
+                raw_json = (
+                    sys.stdin.read()
+                    if args.stdin
+                    else Path(args.file).read_text(encoding="utf-8")
                 )
+                with config.baseline_path.open("r", encoding="utf-8") as fh:
+                    baseline = yaml.safe_load(fh)
+                tg = None if args.no_telegram else _optional_tg(config)
+                try:
+                    res = render_job_from_json(
+                        config=config,
+                        store=store,
+                        job_row=job_row,
+                        raw_json_text=raw_json,
+                        baseline=baseline,
+                        tg=tg,
+                    )
+                except RenderValidationError as exc:
+                    print(json.dumps({"ok": False, "errors": exc.errors}, ensure_ascii=False), file=sys.stderr)
+                    return 1
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0
 
@@ -255,12 +281,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.command == "pause":
                 store.set_state("paused", "1")
-                print("Drain paused.")
+                print("Stage 1 scoring paused.")
                 return 0
 
             if args.command == "resume":
                 store.set_state("paused", "0")
-                print("Drain resumed.")
+                print("Stage 1 scoring resumed.")
                 return 0
 
     except LockBusyError as exc:

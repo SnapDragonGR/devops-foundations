@@ -45,14 +45,11 @@ class Config:
     llm_probe_timeout: float
     llm_read_timeout: float
     shortlist_min_score: int
-    auto_draft_min_score: int
-    auto_draft_daily_cap: int
     ingest_lookback_hours: int
     repost_suppress_days: int
     queue_stale_alert_hours: int
     drain_batch_limit: int
     max_score_attempts: int
-    max_draft_attempts: int
     tg_bot_token: str
     tg_chat_id: str
     tz: str
@@ -85,14 +82,11 @@ def load_config(data_dir_override: Path | None = None) -> Config:
         llm_probe_timeout=_env_float("LLM_PROBE_TIMEOUT", 3.0),
         llm_read_timeout=_env_float("LLM_READ_TIMEOUT", 180.0),
         shortlist_min_score=_env_int("SHORTLIST_MIN_SCORE", 7),
-        auto_draft_min_score=_env_int("AUTO_DRAFT_MIN_SCORE", 8),
-        auto_draft_daily_cap=_env_int("AUTO_DRAFT_DAILY_CAP", 3),
         ingest_lookback_hours=_env_int("INGEST_LOOKBACK_HOURS", 36),
         repost_suppress_days=_env_int("REPOST_SUPPRESS_DAYS", 60),
         queue_stale_alert_hours=_env_int("QUEUE_STALE_ALERT_HOURS", 48),
         drain_batch_limit=_env_int("DRAIN_BATCH_LIMIT", 40),
         max_score_attempts=_env_int("MAX_SCORE_ATTEMPTS", 3),
-        max_draft_attempts=_env_int("MAX_DRAFT_ATTEMPTS", 2),
         tg_bot_token=os.environ.get("JOBHUNTER_TG_BOT_TOKEN", "").strip(),
         tg_chat_id=os.environ.get("JOBHUNTER_TG_CHAT_ID", "").strip(),
         tz=os.environ.get("TZ", "Europe/Stockholm").strip() or "Europe/Stockholm",

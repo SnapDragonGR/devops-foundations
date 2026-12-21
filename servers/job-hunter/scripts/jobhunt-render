@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# jobhunt-render - read Gemini Notebook JSON from clipboard on gleb-fedora,
+# render monochrome A4 PDFs via MCPC job-hunter container, and optionally download PDFs.
+#
+#   jobhunt-render <job_id> [--download]
+set -euo pipefail
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "Usage: jobhunt-render <job_id> [--download]" >&2
+    exit 2
+fi
+
+JOB_ID="$1"
+DOWNLOAD=0
+if [ "${2:-}" = "--download" ]; then
+    DOWNLOAD=1
+elif [ -n "${2:-}" ]; then
+    echo "Unknown flag: $2" >&2
+    exit 2
+fi
+
+if ! [[ "$JOB_ID" =~ ^[0-9]+$ ]]; then
+    echo "Bad job_id: $JOB_ID" >&2
+    exit 2
+fi
+
+read_clipboard() {
+    if command -v wl-paste > /dev/null 2>&1; then
+        wl-paste --no-newline
+    elif command -v xclip > /dev/null 2>&1; then
+        xclip -o -selection clipboard
+    elif command -v xsel > /dev/null 2>&1; then
+        xsel -ob
+    else
+        echo "No clipboard tool found (install wl-clipboard, xclip, or xsel)." >&2
+        exit 1
+    fi
+}
+
+CLIP="$(read_clipboard)"
+if [ -z "$CLIP" ]; then
+    echo "Clipboard is empty." >&2
+    exit 1
+fi
+
+REMOTE_OUT="$(printf '%s' "$CLIP" | ssh mcpc "sudo docker exec -i job-hunter python3 -m jobhunter render ${JOB_ID} --stdin")"
+printf '%s\n' "$REMOTE_OUT"
+
+if [ "$DOWNLOAD" -eq 1 ]; then
+    REMOTE_DIR="$(printf '%s' "$REMOTE_OUT" | python3 -B -c "
+import json, sys
+d = json.load(sys.stdin)['dir']
+print(d.replace('/data/', '/var/lib/job-hunter/', 1))
+")"
+    DEST="$HOME/Downloads/job-${JOB_ID}"
+    mkdir -p -- "$DEST"
+    scp "mcpc:${REMOTE_DIR}/cv.pdf" "mcpc:${REMOTE_DIR}/cover_letter.pdf" "$DEST/"
+    echo "Saved PDFs to $DEST"
+fi

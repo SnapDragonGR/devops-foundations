@@ -42,14 +42,11 @@ def _make_config(tmp_dir: Path, chat_id: str = "123456") -> Config:
         llm_probe_timeout=3.0,
         llm_read_timeout=180.0,
         shortlist_min_score=7,
-        auto_draft_min_score=10,
-        auto_draft_daily_cap=3,
         ingest_lookback_hours=36,
         repost_suppress_days=60,
         queue_stale_alert_hours=48,
         drain_batch_limit=40,
         max_score_attempts=3,
-        max_draft_attempts=2,
         tg_bot_token="placeholder_bot_token_example",
         tg_chat_id=chat_id,
         tz="Europe/Stockholm",
@@ -247,7 +244,7 @@ class TestTelegramBot(unittest.TestCase):
                 self.assertEqual(store.get_state("paused"), "0")
                 with mock.patch.object(OpenAICompatClient, "probe", side_effect=LLMOfflineError("down")):
                     self.assertTrue(handle_update({"message": {"chat": {"id": 999}, "text": "/status"}}, store, tg, cfg))
-                self.assertIn("LLM: offline", tg.sent[-1][0])
+                self.assertIn("LLM (Stage 1): offline", tg.sent[-1][0])
 
                 # Inline button: mark applied, then undo back to shortlisted.
                 cb_applied = {

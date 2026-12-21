@@ -380,3 +380,177 @@ def validate_stage2(
         had_code_fence=flags["had_code_fence"],
         clean_json=flags["clean_json"],
     )
+
+
+def validate_render_payload(
+    raw_text: str,
+    baseline: dict[str, Any],
+) -> ValidationResult:
+    """Validate Gemini Notebook diff JSON for rendering (hard-reject bugs, soft-warn length)."""
+    data, flags, errors = extract_json_object(raw_text)
+    warnings: list[str] = []
+    if data is None:
+        return ValidationResult(
+            ok=False,
+            data=None,
+            errors=errors,
+            warnings=warnings,
+            had_think_tags=flags["had_think_tags"],
+            had_code_fence=flags["had_code_fence"],
+            clean_json=flags["clean_json"],
+        )
+
+    # Extra text outside JSON is only a warning when valid JSON was extracted cleanly from Gemini.
+    filtered_errors = [
+        e for e in errors if not e.startswith("Response included extra text outside")
+    ]
+    if len(filtered_errors) < len(errors):
+        warnings.append("Ignored extra text outside JSON object")
+    errors = filtered_errors
+
+    lang = data.get("language")
+    if lang not in ("en", "sv"):
+        errors.append("language must be 'en' or 'sv'")
+        lang = "en"
+
+    if "include_gpa" in data and not isinstance(data.get("include_gpa"), bool):
+        errors.append("include_gpa must be a boolean (true or false)")
+
+    unheld_terms = _active_unheld_terms(baseline)
+    valid_ids = _valid_fact_ids(baseline)
+    allowed_low = {
+        str(s).strip().lower()
+        for s in (baseline.get("allowed_skills") or [])
+        if str(s).strip()
+    }
+
+    # cv_summary
+    summary = data.get("cv_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        errors.append("cv_summary must be a non-empty string")
+    else:
+        summary_str = summary.strip()
+        if not (60 <= len(summary_str) <= 500):
+            warnings.append(f"cv_summary length {len(summary_str)} chars (typical 60-500)")
+        md_hits = find_markdown_tokens(summary_str)
+        if md_hits:
+            errors.append(f"cv_summary contains markdown tokens: {', '.join(md_hits)}")
+        if _has_nested_parens(summary_str):
+            errors.append("cv_summary contains nested or double parentheses")
+        _check_ban_phrases(summary_str, baseline, "cv_summary", errors)
+        unheld_hits = _find_terms(summary_str, unheld_terms)
+        if unheld_hits:
+            errors.append(f"cv_summary mentions unheld skills: {', '.join(unheld_hits)}")
+
+    # prioritize_skills (soft-warn & ignored safely if unknown)
+    if "prioritize_skills" in data:
+        prio = data.get("prioritize_skills")
+        if not isinstance(prio, list):
+            warnings.append("prioritize_skills was not a list (ignored)")
+        else:
+            for item in prio:
+                if not isinstance(item, str) or not item.strip():
+                    warnings.append("Ignored empty entry in prioritize_skills")
+                    continue
+                if allowed_low and item.strip().lower() not in allowed_low:
+                    warnings.append(f"Ignored unverified skill in prioritize_skills: {item.strip()}")
+
+    # include_fact_ids (optional; when present must be non-empty list of valid unique IDs)
+    if "include_fact_ids" in data:
+        raw_inc = data.get("include_fact_ids")
+        if not isinstance(raw_inc, list) or not raw_inc:
+            errors.append("include_fact_ids must be a non-empty list of fact_ids")
+        else:
+            seen_inc: set[str] = set()
+            for idx, fid_raw in enumerate(raw_inc):
+                if not isinstance(fid_raw, str) or not fid_raw.strip():
+                    errors.append(f"include_fact_ids[{idx}] must be a non-empty string")
+                    continue
+                fid = fid_raw.strip()
+                if fid not in valid_ids:
+                    errors.append(f"include_fact_ids[{idx}] has unknown fact_id: '{fid}'")
+                elif fid in seen_inc:
+                    errors.append(f"include_fact_ids contains duplicate fact_id: '{fid}'")
+                seen_inc.add(fid)
+
+    # bullet_overrides (optional dict {fact_id: tweaked text})
+    if "bullet_overrides" in data:
+        raw_ov = data.get("bullet_overrides")
+        if not isinstance(raw_ov, dict):
+            errors.append("bullet_overrides must be an object mapping fact_id to text")
+        else:
+            for fid_raw, txt_raw in raw_ov.items():
+                fid = str(fid_raw).strip()
+                if fid not in valid_ids:
+                    errors.append(f"bullet_overrides has unknown fact_id: '{fid}'")
+                    continue
+                if not isinstance(txt_raw, str) or not txt_raw.strip():
+                    errors.append(f"bullet_overrides['{fid}'] must be a non-empty string")
+                    continue
+                txt = txt_raw.strip()
+                if len(txt) > 190:
+                    warnings.append(f"bullet_overrides['{fid}'] is {len(txt)} chars (typical <= 190)")
+                md_hits = find_markdown_tokens(txt)
+                if md_hits:
+                    errors.append(
+                        f"bullet_overrides['{fid}'] contains markdown tokens: {', '.join(md_hits)}"
+                    )
+                if _has_nested_parens(txt):
+                    errors.append(
+                        f"bullet_overrides['{fid}'] contains nested or double parentheses"
+                    )
+                _check_ban_phrases(txt, baseline, f"bullet_overrides['{fid}']", errors)
+                unheld_hits = _find_terms(txt, unheld_terms)
+                if unheld_hits:
+                    errors.append(
+                        f"bullet_overrides['{fid}'] mentions unheld skills: {', '.join(unheld_hits)}"
+                    )
+
+    # cover_letter_paragraphs
+    raw_paras = data.get("cover_letter_paragraphs")
+    paras: list[str] = []
+    if not isinstance(raw_paras, list) or not raw_paras:
+        errors.append("cover_letter_paragraphs must be a non-empty list of strings")
+    else:
+        for idx, para in enumerate(raw_paras):
+            if not isinstance(para, str) or not para.strip():
+                errors.append(f"cover_letter_paragraphs[{idx}] must be a non-empty string")
+                continue
+            p = para.strip()
+            md_hits = find_markdown_tokens(p)
+            if md_hits:
+                errors.append(
+                    f"cover_letter_paragraphs[{idx}] contains markdown tokens: {', '.join(md_hits)}"
+                )
+            if _has_nested_parens(p):
+                errors.append(
+                    f"cover_letter_paragraphs[{idx}] contains nested or double parentheses"
+                )
+            _check_ban_phrases(p, baseline, f"cover_letter_paragraphs[{idx}]", errors)
+            paras.append(p)
+
+        full_cl = "\n\n".join(paras)
+        word_count = len(full_cl.split())
+        if word_count < 130 or word_count > 320:
+            warnings.append(f"Cover letter is {word_count} words (typical 130-320)")
+
+        cl_unheld_hits = _find_terms(full_cl, unheld_terms)
+        if cl_unheld_hits:
+            warnings.append(
+                f"Cover letter mentions unheld tech (verify honest phrasing): {', '.join(cl_unheld_hits)}"
+            )
+
+        if lang == "sv":
+            low_cl = full_cl.lower()
+            if "engelsk" not in low_cl or "svensk" not in low_cl:
+                warnings.append("Swedish cover letter does not mention both English and Swedish levels")
+
+    return ValidationResult(
+        ok=(len(errors) == 0),
+        data=data,
+        errors=errors,
+        warnings=warnings,
+        had_think_tags=flags["had_think_tags"],
+        had_code_fence=flags["had_code_fence"],
+        clean_json=flags["clean_json"],
+    )
