@@ -13,6 +13,7 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.IGNORECASE | re.DOTALL)
 _LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•]\s+)")
 _MD_HEADING_RE = re.compile(r"(?:^|\n|\s)#{1,6}\s")
+_NESTED_PARENS_RE = re.compile(r"\([^()]*\([^()]*\)[^()]*\)")
 _WORK_PERMIT_BLOCKER_RE = re.compile(
     r"(?i)(?:work\s*permit|visa|sponsorship|arbetstillstånd|uppehållstillstånd)"
 )
@@ -102,6 +103,10 @@ def find_markdown_tokens(text: str) -> list[str]:
     if _LEADING_BULLET_RE.match(text):
         found.append("leading bullet")
     return found
+
+
+def _has_nested_parens(text: str) -> bool:
+    return ("((" in text) or ("))" in text) or bool(_NESTED_PARENS_RE.search(text))
 
 
 def _check_ban_phrases(text: str, baseline: dict[str, Any], field_name: str, errors: list[str]) -> None:
@@ -254,6 +259,8 @@ def validate_stage2(
         md_hits = find_markdown_tokens(summary_str)
         if md_hits:
             errors.append(f"cv_summary contains markdown tokens: {', '.join(md_hits)}")
+        if _has_nested_parens(summary_str):
+            errors.append("cv_summary contains nested or double parentheses")
         _check_ban_phrases(summary_str, baseline, "cv_summary", errors)
         unheld_hits = _find_terms(summary_str, unheld_terms)
         if unheld_hits:
@@ -289,8 +296,8 @@ def validate_stage2(
     if not isinstance(raw_bullets, list):
         errors.append("tailored_bullets must be a list of {fact_id, text} objects")
     else:
-        if not (3 <= len(raw_bullets) <= 10):
-            errors.append(f"tailored_bullets must contain 3 to 10 items (got {len(raw_bullets)})")
+        if not (3 <= len(raw_bullets) <= 12):
+            errors.append(f"tailored_bullets must contain 3 to 12 items (got {len(raw_bullets)})")
         seen_ids: set[str] = set()
         for idx, item in enumerate(raw_bullets):
             if not isinstance(item, dict):
@@ -313,6 +320,8 @@ def validate_stage2(
             md_hits = find_markdown_tokens(t)
             if md_hits:
                 errors.append(f"tailored_bullets[{idx}].text contains markdown tokens: {', '.join(md_hits)}")
+            if _has_nested_parens(t):
+                errors.append(f"tailored_bullets[{idx}].text contains nested or double parentheses")
             _check_ban_phrases(t, baseline, f"tailored_bullets[{idx}].text", errors)
             unheld_hits = _find_terms(t, unheld_terms)
             if unheld_hits:
@@ -338,6 +347,8 @@ def validate_stage2(
                 errors.append(
                     f"cover_letter_paragraphs[{idx}] contains markdown tokens: {', '.join(md_hits)}"
                 )
+            if _has_nested_parens(p):
+                errors.append(f"cover_letter_paragraphs[{idx}] contains nested or double parentheses")
             _check_ban_phrases(p, baseline, f"cover_letter_paragraphs[{idx}]", errors)
             paras.append(p)
 

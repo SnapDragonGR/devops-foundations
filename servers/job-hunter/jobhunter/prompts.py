@@ -185,11 +185,14 @@ def build_stage2_messages(
         '  "selected_skills": [<4 to 16 UNIQUE strings copied VERBATIM from allowed_skills>],\n'
         '  "tailored_bullets": [\n'
         '    {"fact_id": "<exact allowed fact_id>", "text": "<rephrased bullet, 20-155 chars, no bullet prefix>"}\n'
-        "  ],  // 4 to 8 items, unique fact_ids only\n"
+        "  ],  // 6 to 10 items (max 12), unique fact_ids spanning experience and projects\n"
         '  "cover_letter_paragraphs": [<3 to 4 plain-text paragraphs, total 160-290 words across all paragraphs>]\n'
         "}\n\n"
         "Hard constraints:\n"
         "- Plain text only: NEVER emit **, __, backticks, #, |, ](, or leading '- '/'* '/'• ' bullets.\n"
+        "- Do NOT start cover_letter_paragraphs[0] with a greeting ('Hej ...' / 'Dear ...') and do NOT end with a "
+        "sign-off ('Sincerely' / 'Med vänliga hälsningar') — the template adds those automatically.\n"
+        "- Do NOT use nested parentheses '(... (...))' or '((...))' anywhere; keep prose plain, direct, and free of corporate buzzwords.\n"
         "- NEVER claim any skill from unheld_tech_watch in cv_summary or tailored_bullets.\n"
         f"- Candidate graduation: {grad_note}. Work authorization: EU Varaktigt bosatt (no work permit needed). "
         "Holds B-körkort.\n"

@@ -1,4 +1,4 @@
-"""Jinja2 + WeasyPrint A4 CV/cover-letter renderer with locked facts & pagination guard."""
+"""Jinja2 + WeasyPrint A4 CV/cover-letter renderer matching Gleb's monochrome baseline."""
 
 from __future__ import annotations
 
@@ -14,36 +14,45 @@ TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 LABELS: dict[str, dict[str, str]] = {
     "en": {
-        "summary": "Summary",
-        "skills": "Technical Skills",
-        "experience": "Experience",
-        "projects": "Selected Projects",
-        "education": "Education",
+        "summary": "SUMMARY",
+        "education": "EDUCATION",
+        "skills": "TECHNICAL SKILLS",
+        "projects": "TECHNICAL PROJECTS",
+        "experience": "WORK EXPERIENCE",
+        "languages": "LANGUAGES",
         "coursework": "Relevant coursework",
-        "languages": "Languages",
-        "driving_license": "Driving License",
+        "repo_prefix": "Public GitHub Monorepo",
         "cover_letter_title": "Cover Letter",
-        "subject_prefix": "Application",
-        "greeting": "Dear Recruitment Team at",
-        "signoff": "Sincerely",
+        "greeting_tpl": "Dear {employer} Recruitment Team,",
+        "signoff": "Sincerely,",
     },
     "sv": {
-        "summary": "Sammanfattning",
-        "skills": "Tekniska färdigheter",
-        "experience": "Erfarenhet",
-        "projects": "Utvalda projekt",
-        "education": "Utbildning",
+        "summary": "SAMMANFATTNING",
+        "education": "UTBILDNING",
+        "skills": "TEKNISKA FÄRDIGHETER",
+        "projects": "TEKNISKA PROJEKT",
+        "experience": "ARBETSLIVSERFARENHET",
+        "languages": "SPRÅK",
         "coursework": "Relevanta kurser",
-        "languages": "Språk",
-        "driving_license": "Körkort",
+        "repo_prefix": "Publikt GitHub-repo",
         "cover_letter_title": "Personligt brev",
-        "subject_prefix": "Ansökan",
-        "greeting": "Hej rekryteringsteamet på",
-        "signoff": "Vänliga hälsningar",
+        "greeting_tpl": "Hej {employer},",
+        "signoff": "Med vänliga hälsningar,",
     },
 }
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_LEADING_GREETING_RE = re.compile(
+    r"^(?:hej(?:\s+[^,!\n]{1,60})?|dear(?:\s+[^,!\n]{1,60})?|hello(?:\s+[^,!\n]{1,60})?|hi(?:\s+[^,!\n]{1,60})?)[,!]\s*",
+    re.IGNORECASE,
+)
+_SIGNOFF_ONLY_RE = re.compile(
+    r"^(?:sincerely|best\s+regards|kind\s+regards|regards|yours\s+sincerely|"
+    r"med\s+vänliga\s+hälsningar|vänliga\s+hälsningar|hälsningar|mvh)"
+    r"[,.\s]*(?:\n.*)?$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -95,20 +104,74 @@ def _display_url(raw: str) -> str:
     return val.rstrip("/")
 
 
-def _candidate_context(baseline: dict[str, Any], lang: str) -> dict[str, str]:
+def _flatten_nested_parens(text: str) -> str:
+    """Strip inner parentheses so values wrapped in '(...)' never render '((...))'."""
+    val = (text or "").replace("((", "").replace("))", "")
+    val = val.replace("(", ", ").replace(")", "")
+    val = re.sub(r"\s*,\s*", ", ", val)
+    val = _MULTI_SPACE_RE.sub(" ", val).strip(" ,")
+    return val
+
+
+def _strip_duplicate_greeting(paragraphs: list[str]) -> list[str]:
+    if not paragraphs:
+        return []
+    out = list(paragraphs)
+    first = out[0].strip()
+    m = _LEADING_GREETING_RE.match(first)
+    if m:
+        rest = first[m.end() :].strip()
+        if not rest:
+            out.pop(0)
+        else:
+            out[0] = rest[0].upper() + rest[1:]
+    return out
+
+
+def _strip_duplicate_signoff(paragraphs: list[str]) -> list[str]:
+    out = list(paragraphs)
+    while out and _SIGNOFF_ONLY_RE.match(out[-1].strip()):
+        out.pop()
+    return out
+
+
+def _candidate_context(baseline: dict[str, Any], lang: str) -> dict[str, Any]:
     cand = baseline.get("candidate") or {}
     loc_key = "location_sv" if lang == "sv" else "location_en"
-    gh_raw = str(cand.get("github") or "")
-    li_raw = str(cand.get("linkedin") or "")
+    location = str(cand.get(loc_key) or cand.get("location_en") or "").strip()
+    phone = str(cand.get("phone") or "").strip()
+    email = str(cand.get("email") or "").strip()
+    li_raw = str(cand.get("linkedin") or "").strip()
+    gh_raw = str(cand.get("github") or "").strip()
+
+    contact_parts: list[dict[str, str]] = []
+    if location:
+        contact_parts.append({"label": location, "url": ""})
+    if phone:
+        contact_parts.append({"label": phone, "url": ""})
+    if email:
+        contact_parts.append({"label": email, "url": f"mailto:{email}"})
+    if li_raw:
+        contact_parts.append({
+            "label": _display_url(li_raw),
+            "url": _safe_http_url(li_raw),
+        })
+    if gh_raw:
+        contact_parts.append({
+            "label": _display_url(gh_raw),
+            "url": _safe_http_url(gh_raw),
+        })
+
     return {
-        "full_name": str(cand.get("full_name") or ""),
-        "email": str(cand.get("email") or ""),
-        "phone": str(cand.get("phone") or ""),
-        "location": str(cand.get(loc_key) or cand.get("location_en") or ""),
+        "full_name": str(cand.get("full_name") or "").strip(),
+        "email": email,
+        "phone": phone,
+        "location": location,
         "github_url": _safe_http_url(gh_raw),
         "github_display": _display_url(gh_raw),
         "linkedin_url": _safe_http_url(li_raw),
         "linkedin_display": _display_url(li_raw),
+        "contact_parts": contact_parts,
     }
 
 
@@ -124,34 +187,81 @@ def _bullet_map_by_fact_id(tailored: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _build_skill_groups(
+    baseline: dict[str, Any],
+    selected_skills: list[str],
+    use_lang: str,
+) -> list[dict[str, Any]]:
+    raw_groups = baseline.get("skill_groups")
+    if not isinstance(raw_groups, list) or not raw_groups:
+        return []
+    selected_order = {
+        str(s).strip().lower(): idx
+        for idx, s in enumerate(selected_skills)
+        if str(s).strip()
+    }
+    groups_out: list[dict[str, Any]] = []
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            continue
+        label = str(grp.get(f"label_{use_lang}") or grp.get("label_en") or "").strip()
+        items = [str(x).strip() for x in (grp.get("items") or []) if str(x).strip()]
+        if not label or not items:
+            continue
+        prioritized = sorted(
+            enumerate(items),
+            key=lambda pair: (
+                0 if pair[1].lower() in selected_order else 1,
+                selected_order.get(pair[1].lower(), pair[0]),
+            ),
+        )
+        groups_out.append({
+            "label": label,
+            "items": [val for _i, val in prioritized],
+        })
+    return groups_out
+
+
 def build_cv_context(
     baseline: dict[str, Any],
     tailored: dict[str, Any],
     lang: str,
     compact: bool = False,
 ) -> dict[str, Any]:
-    """Assemble locked-facts CV template context from baseline + validated Stage 2 JSON."""
+    """Assemble locked-facts CV template context matching Gleb's monochrome layout."""
     use_lang = "sv" if lang == "sv" else "en"
+    labels = LABELS[use_lang]
     bullets_by_fid = _bullet_map_by_fact_id(tailored)
+    selected_skills = [str(s) for s in (tailored.get("selected_skills") or [])]
 
-    experience_entries: list[dict[str, Any]] = []
-    for entry in baseline.get("experience") or []:
-        matched = [
-            bullets_by_fid[str(f.get("fact_id") or "").strip()]
-            for f in (entry.get("facts") or [])
-            if str(f.get("fact_id") or "").strip() in bullets_by_fid
-        ]
-        if not matched:
-            continue
-        experience_entries.append({
-            "employer": str(entry.get("employer") or ""),
-            "title": str(
-                entry.get(f"title_{use_lang}") or entry.get("title_en") or ""
-            ),
-            "period": str(
-                entry.get(f"period_{use_lang}") or entry.get("period_en") or ""
-            ),
-            "bullets": matched,
+    education_entries: list[dict[str, Any]] = []
+    for edu in baseline.get("education") or []:
+        program = str(edu.get(f"program_{use_lang}") or edu.get("program_en") or "").strip()
+        institution = str(edu.get("institution") or "").strip()
+        period = str(edu.get(f"period_{use_lang}") or edu.get("period_en") or "").strip()
+        header_line = " | ".join(p for p in (program, institution, period) if p)
+
+        bullets: list[str] = []
+        meta_parts: list[str] = []
+        if edu.get("credits"):
+            meta_parts.append(str(edu["credits"]))
+        if edu.get("gpa"):
+            gpa_label = "betygssnitt" if use_lang == "sv" else "GPA"
+            meta_parts.append(f"{gpa_label}: {edu['gpa']}")
+        if meta_parts:
+            bullets.append(", ".join(meta_parts) + ".")
+        cw = edu.get("coursework") or []
+        if isinstance(cw, list) and cw:
+            cw_str = ", ".join(str(x).strip() for x in cw if str(x).strip())
+            if cw_str:
+                bullets.append(f"{labels['coursework']}: {cw_str}.")
+
+        education_entries.append({
+            "institution": institution,
+            "program": program,
+            "period": period,
+            "header_line": header_line,
+            "bullets": bullets,
         })
 
     project_entries: list[dict[str, Any]] = []
@@ -163,59 +273,60 @@ def build_cv_context(
         ]
         if not matched:
             continue
+        name = str(entry.get(f"name_{use_lang}") or entry.get("name_en") or "").strip()
+        period = str(entry.get(f"period_{use_lang}") or entry.get("period_en") or "").strip()
+        repo_raw = str(entry.get("repo") or "").strip()
         project_entries.append({
-            "name": str(entry.get(f"name_{use_lang}") or entry.get("name_en") or ""),
-            "period": str(
-                entry.get(f"period_{use_lang}") or entry.get("period_en") or ""
-            ),
+            "name": name,
+            "period": period,
+            "header_line": " | ".join(p for p in (name, period) if p),
+            "repo_url": _safe_http_url(repo_raw),
+            "repo_display": _display_url(repo_raw),
             "bullets": matched,
         })
 
-    education_entries: list[dict[str, Any]] = []
-    for edu in baseline.get("education") or []:
-        meta_parts: list[str] = []
-        if edu.get("credits"):
-            meta_parts.append(str(edu["credits"]))
-        if edu.get("gpa"):
-            gpa_label = "Snitt" if use_lang == "sv" else "GPA"
-            meta_parts.append(f"{gpa_label}: {edu['gpa']}")
-        cw = edu.get("coursework") or []
-        cw_str = ", ".join(str(x) for x in cw if str(x).strip()) if isinstance(cw, list) else ""
-        education_entries.append({
-            "institution": str(edu.get("institution") or ""),
-            "program": str(
-                edu.get(f"program_{use_lang}") or edu.get("program_en") or ""
-            ),
-            "period": str(
-                edu.get(f"period_{use_lang}") or edu.get("period_en") or ""
-            ),
-            "meta": " · ".join(meta_parts),
-            "coursework": cw_str,
+    experience_entries: list[dict[str, Any]] = []
+    for entry in baseline.get("experience") or []:
+        matched = [
+            bullets_by_fid[str(f.get("fact_id") or "").strip()]
+            for f in (entry.get("facts") or [])
+            if str(f.get("fact_id") or "").strip() in bullets_by_fid
+        ]
+        if not matched:
+            continue
+        employer = str(entry.get("employer") or "").strip()
+        title = str(entry.get(f"title_{use_lang}") or entry.get("title_en") or "").strip()
+        period = str(entry.get(f"period_{use_lang}") or entry.get("period_en") or "").strip()
+        experience_entries.append({
+            "employer": employer,
+            "title": title,
+            "period": period,
+            "header_line": " | ".join(p for p in (title, employer, period) if p),
+            "bullets": matched,
         })
 
-    languages: list[dict[str, str]] = []
+    languages_parts: list[str] = []
     for item in baseline.get("languages") or []:
-        languages.append({
-            "name": str(item.get(f"name_{use_lang}") or item.get("name_en") or ""),
-            "level": str(item.get(f"level_{use_lang}") or item.get("level_en") or ""),
-        })
-
-    work_auth = baseline.get("work_authorization") or {}
-    driving = baseline.get("driving_license") or {}
+        name = str(item.get(f"name_{use_lang}") or item.get("name_en") or "").strip()
+        raw_level = str(item.get(f"level_{use_lang}") or item.get("level_en") or "").strip()
+        level = _flatten_nested_parens(raw_level)
+        if name and level:
+            languages_parts.append(f"{name} ({level})")
+        elif name:
+            languages_parts.append(name)
 
     return {
         "lang": use_lang,
         "compact": compact,
-        "labels": LABELS[use_lang],
+        "labels": labels,
         "candidate": _candidate_context(baseline, use_lang),
-        "work_authorization": str(work_auth.get(use_lang) or work_auth.get("en") or ""),
-        "driving_license": str(driving.get(use_lang) or driving.get("en") or ""),
         "summary": str(tailored.get("cv_summary") or "").strip(),
-        "skills": [str(s) for s in (tailored.get("selected_skills") or [])],
-        "experience_entries": experience_entries,
-        "project_entries": project_entries,
+        "skills": selected_skills,
+        "skill_groups": _build_skill_groups(baseline, selected_skills, use_lang),
         "education_entries": education_entries,
-        "languages": languages,
+        "project_entries": project_entries,
+        "experience_entries": experience_entries,
+        "languages_line": ", ".join(languages_parts),
     }
 
 
@@ -227,30 +338,28 @@ def build_cover_letter_context(
     today_iso: str,
     compact: bool = False,
 ) -> dict[str, Any]:
-    """Assemble locked-facts cover letter template context."""
+    """Assemble locked-facts cover letter context matching Gleb's baseline layout."""
     use_lang = "sv" if lang == "sv" else "en"
-    job_location = ""
-    raw_locs = job.get("locations_json")
-    if raw_locs:
-        try:
-            items = json.loads(str(raw_locs))
-            if isinstance(items, list) and items:
-                job_location = ", ".join(str(x) for x in items if str(x).strip())
-        except json.JSONDecodeError:
-            job_location = ""
-    elif job.get("municipality"):
-        job_location = str(job["municipality"])
+    labels = LABELS[use_lang]
+    employer = str(job.get("employer_raw") or job.get("employer") or "").strip() or (
+        "er" if use_lang == "sv" else "your team"
+    )
+    raw_paras = [
+        str(p).strip()
+        for p in (tailored.get("cover_letter_paragraphs") or [])
+        if str(p).strip()
+    ]
+    cleaned_paras = _strip_duplicate_signoff(_strip_duplicate_greeting(raw_paras))
 
     return {
         "lang": use_lang,
         "compact": compact,
-        "labels": LABELS[use_lang],
+        "labels": labels,
         "candidate": _candidate_context(baseline, use_lang),
         "date_iso": today_iso,
-        "employer": str(job.get("employer_raw") or job.get("employer") or ""),
-        "job_title": str(job.get("title_raw") or job.get("headline") or ""),
-        "job_location": job_location,
-        "paragraphs": [str(p).strip() for p in (tailored.get("cover_letter_paragraphs") or []) if str(p).strip()],
+        "employer": employer,
+        "greeting": labels["greeting_tpl"].format(employer=employer),
+        "paragraphs": cleaned_paras,
     }
 
 
@@ -288,12 +397,10 @@ def render_application_bundle(
     render_html = html_renderer or render_template_html
     render_pdf = pdf_renderer or render_html_to_pdf_weasyprint
 
-    # Layer 1: standard spacing.
     cv_compact = False
     cv_html = render_html("cv.html.j2", build_cv_context(baseline, tailored, lang, compact=False))
     cv_pdf, cv_pages = render_pdf(cv_html)
 
-    # Layer 2: automatic .compact CSS pass on CV overflow.
     if cv_pages > 2:
         cv_compact = True
         cv_html = render_html("cv.html.j2", build_cv_context(baseline, tailored, lang, compact=True))

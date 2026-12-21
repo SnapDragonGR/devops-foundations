@@ -22,12 +22,12 @@ driving_license:
 languages:
   - name_en: "English"
     name_sv: "Engelska"
-    level_en: "Fluent (working language)"
-    level_sv: "Flytande (arbetsspråk)"
+    level_en: "Full Professional Proficiency"
+    level_sv: "Flytande"
   - name_en: "Swedish"
     name_sv: "Svenska"
-    level_en: "Basic (actively improving)"
-    level_sv: "Grundläggande (aktivt under utveckling)"
+    level_en: "Basic Knowledge"
+    level_sv: "Grundläggande"
 
 honesty_rules:
   expected_graduation_en: "Expected May 2027"
@@ -83,6 +83,24 @@ unheld_tech_watch:
   - "AWS"
   - "Azure"
   - "GCP"
+
+# Grouped TECHNICAL SKILLS bullets rendered in CV (matching baseline layout).
+skill_groups:
+  - label_en: "Operating Systems & Hardware"
+    label_sv: "Operativsystem och hårdvara"
+    items: ["Linux (Debian, Fedora)", "Bash", "systemd"]
+  - label_en: "Containers & Automation"
+    label_sv: "Containrar och automatisering"
+    items: ["Docker", "Docker Compose", "Ansible", "Git"]
+  - label_en: "Networking & Security"
+    label_sv: "Nätverk och säkerhet"
+    items: ["TCP/IP Networking", "DNS / Pi-hole", "Nginx", "WireGuard", "Tailscale", "firewalld", "SSH"]
+  - label_en: "Monitoring, Logging & Recovery"
+    label_sv: "Övervakning, loggning och återställning"
+    items: ["Restic"]
+  - label_en: "Programming & Databases"
+    label_sv: "Programmering och databaser"
+    items: ["Python", "SQLite"]
 
 education:
   - id: "edu_lnu"

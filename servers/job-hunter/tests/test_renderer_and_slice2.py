@@ -186,28 +186,74 @@ class _FakeTelegram:
 
 
 class TestRenderer(unittest.TestCase):
+    def test_templates_are_monochrome_and_match_baseline_structure(self):
+        tpl_dir = PROJECT_ROOT / "jobhunter" / "templates"
+        cv_tpl = (tpl_dir / "cv.html.j2").read_text(encoding="utf-8")
+        cl_tpl = (tpl_dir / "cover_letter.html.j2").read_text(encoding="utf-8")
+        for name, txt in (("cv", cv_tpl), ("cover_letter", cl_tpl)):
+            with self.subTest(template=name):
+                self.assertNotIn("#0f3a63", txt)
+                self.assertNotIn("border-bottom", txt)
+                self.assertIn("#000000", txt)
+                self.assertIn("#1155cc", txt)
+        self.assertNotIn("subject_prefix", cl_tpl)
+        self.assertNotIn("date_iso", cl_tpl)
+
     def test_cv_and_cover_letter_context_locks_facts_and_omits_unused_projects(self):
         baseline = _load_baseline()
+        # Inject inner parens in a language level to confirm renderer never emits ((...)).
+        baseline["languages"][1]["level_sv"] = "Grundläggande (aktivt under utveckling)"
         tailored = _valid_stage2_dict("sv")
         ctx = build_cv_context(baseline, tailored, "sv", compact=True)
-        self.assertEqual(ctx["labels"]["experience"], "Erfarenhet")
+        self.assertEqual(ctx["labels"]["experience"], "ARBETSLIVSERFARENHET")
+        self.assertEqual(ctx["labels"]["projects"], "TEKNISKA PROJEKT")
         self.assertTrue(ctx["compact"])
         self.assertEqual(len(ctx["experience_entries"]), 1)
         self.assertEqual(ctx["experience_entries"][0]["employer"], "Neocortex AB")
         # proj_linux has no selected fact_id, so it must be omitted cleanly.
         self.assertEqual(len(ctx["project_entries"]), 1)
         self.assertIn("Debian 13", ctx["project_entries"][0]["name"])
-        self.assertIn("Förväntad examen maj 2027", ctx["education_entries"][0]["period"])
+        self.assertIn("Förväntad examen maj 2027", ctx["education_entries"][0]["header_line"])
+        # Zero nested/double parentheses in languages_line.
+        self.assertNotIn("((", ctx["languages_line"])
+        self.assertNotIn("))", ctx["languages_line"])
+        self.assertIn("Svenska (Grundläggande, aktivt under utveckling)", ctx["languages_line"])
+        # skill_groups keeps 5 groups and moves selected_skills (e.g. systemd) to front.
+        tailored["selected_skills"] = ["systemd", "Bash", "Docker", "Ansible"]
+        ctx2 = build_cv_context(baseline, tailored, "sv", compact=True)
+        self.assertEqual(len(ctx2["skill_groups"]), 5)
+        self.assertEqual(ctx2["skill_groups"][0]["items"][0], "systemd")
 
+        # Duplicate greeting + sign-off from LLM are stripped cleanly.
+        tailored_dup = _valid_stage2_dict("sv")
+        tailored_dup["cover_letter_paragraphs"] = [
+            "Hej Exempel AB, jag söker rollen som junior drifttekniker.",
+            "Jag gillar Linux och Docker.",
+            "Med vänliga hälsningar,",
+        ]
         job = {
             "id": 7,
             "employer_raw": "Exempel AB",
             "title_raw": "Junior Drifttekniker",
             "locations_json": '["Växjö", "Malmö"]',
         }
-        cl_ctx = build_cover_letter_context(baseline, tailored, job, "sv", "2026-12-21")
-        self.assertEqual(cl_ctx["labels"]["subject_prefix"], "Ansökan")
-        self.assertEqual(cl_ctx["job_location"], "Växjö, Malmö")
+        cl_ctx = build_cover_letter_context(baseline, tailored_dup, job, "sv", "2026-12-21")
+        self.assertEqual(cl_ctx["greeting"], "Hej Exempel AB,")
+        self.assertEqual(len(cl_ctx["paragraphs"]), 2)
+        self.assertEqual(cl_ctx["paragraphs"][0], "Jag söker rollen som junior drifttekniker.")
+
+    def test_stage2_validator_rejects_double_and_nested_parentheses(self):
+        from jobhunter.validator import validate_stage2
+
+        baseline = _load_baseline()
+        bad = _valid_stage2_dict("en")
+        bad["cv_summary"] += " Runs services ((Docker)) daily."
+        bad["tailored_bullets"][0]["text"] = "Operates a server (Debian 13 (headless)) with Docker and firewalld."
+        res = validate_stage2(json.dumps(bad), baseline, "en")
+        self.assertFalse(res.ok)
+        joined = " | ".join(res.errors)
+        self.assertIn("cv_summary contains nested or double parentheses", joined)
+        self.assertIn("tailored_bullets[0].text contains nested or double parentheses", joined)
 
     def test_deny_url_fetcher_and_slugify(self):
         for url in ("http://example.com/a.png", "https://evil.test/x", "file:///etc/passwd"):
