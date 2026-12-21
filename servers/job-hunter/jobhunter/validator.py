@@ -453,6 +453,23 @@ def validate_render_payload(
                 if _has_nested_parens(greet_str):
                     errors.append("greeting contains nested or double parentheses")
 
+    if "company_name" in data and data.get("company_name") is not None:
+        raw_comp = data.get("company_name")
+        if not isinstance(raw_comp, str):
+            errors.append("company_name must be a string")
+        else:
+            comp_str = raw_comp.strip()
+            if comp_str:
+                if "\n" in comp_str or "\r" in comp_str:
+                    errors.append("company_name must be a single line")
+                if len(comp_str) > 80:
+                    errors.append(f"company_name exceeds 80 chars (got {len(comp_str)})")
+                if "/" in comp_str or "\\" in comp_str or ".." in comp_str:
+                    errors.append("company_name contains forbidden path characters")
+                md_hits = find_markdown_tokens(comp_str)
+                if md_hits:
+                    errors.append(f"company_name contains markdown tokens: {', '.join(md_hits)}")
+
     unheld_terms = _active_unheld_terms(baseline)
     valid_ids = _valid_fact_ids(baseline)
     allowed_low = {

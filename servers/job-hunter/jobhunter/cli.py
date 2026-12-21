@@ -139,7 +139,7 @@ def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
             "locations_json": json.dumps(["Växjö"]),
         }
         bundle = render_application_bundle(baseline, tailored, job, lang, today_iso)
-        paths = write_bundle_artifacts(out_dir, job, tailored, bundle)
+        paths = write_bundle_artifacts(out_dir, job, tailored, bundle, baseline=baseline)
         cv_magic = bundle.cv_pdf[:5] == b"%PDF-"
         cl_magic = bundle.cl_pdf[:5] == b"%PDF-"
         gpa_omitted = ("3.47" not in bundle.cv_html) and ("ECTS" not in bundle.cv_html)
@@ -152,6 +152,8 @@ def _run_render_smoke(baseline_path: Path, out_dir: Path) -> int:
             "cv_compact": bundle.cv_compact,
             "cl_pages": bundle.cl_pages,
             "cl_compact": bundle.cl_compact,
+            "cv_pdf": paths["cv_pdf"].name,
+            "cl_pdf": paths["cl_pdf"].name,
             "dir": str(paths["dir"]),
         }
     print(json.dumps(report, ensure_ascii=False, indent=2))

@@ -1,0 +1,11 @@
+[Unit]
+Description=Pull rendered job-hunter PDFs into ~/Documents/job every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -42,7 +42,13 @@ LABELS: dict[str, dict[str, str]] = {
 }
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_NON_FILE_PART_RE = re.compile(r"[^A-Za-z0-9]+")
 _SOLE_PROP_EMPLOYER_RE = re.compile(r"^([A-ZÅÄÖ][a-zåäö-]+),\s*([A-ZÅÄÖ][a-zåäö-]+)$")
+_CORP_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:sweden|sverige|group|nordic|nordics|europe|international))?"
+    r"\s+(?:ab|aktiebolag|inc\.?|ltd\.?|gmbh|aps|as|oy)\s*$",
+    re.IGNORECASE,
+)
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _LEADING_GREETING_RE = re.compile(
     r"^(?:hej(?:\s+[^,!\n]{1,60})?|dear(?:\s+[^,!\n]{1,60})?|hello(?:\s+[^,!\n]{1,60})?|hi(?:\s+[^,!\n]{1,60})?)[,!]\s*",
@@ -95,6 +101,57 @@ def _normalize_employer_for_greeting(employer: str) -> str:
     if m:
         return f"{m.group(2)} {m.group(1)}"
     return (employer or "").strip()
+
+
+def _clean_filename_part(raw: str, max_len: int = 36, fallback: str = "Document") -> str:
+    val = (
+        (raw or "")
+        .replace("å", "a")
+        .replace("ä", "a")
+        .replace("ö", "o")
+        .replace("é", "e")
+        .replace("Å", "A")
+        .replace("Ä", "A")
+        .replace("Ö", "O")
+        .replace("É", "E")
+    )
+    cleaned = _NON_FILE_PART_RE.sub("_", val).strip("_")
+    cleaned = cleaned[:max_len].rstrip("_")
+    return cleaned or fallback
+
+
+def clean_company_name(job: dict[str, Any], tailored: dict[str, Any]) -> str:
+    """Return a clean ASCII filename segment for the employer/company."""
+    override = str(tailored.get("company_name") or "").strip()
+    if override:
+        return _clean_filename_part(override, max_len=36, fallback="Company")
+    raw_emp = _normalize_employer_for_greeting(
+        str(job.get("employer_raw") or job.get("employer") or "").strip()
+    )
+    for _ in range(2):
+        stripped = _CORP_SUFFIX_RE.sub("", raw_emp).strip()
+        if stripped == raw_emp:
+            break
+        raw_emp = stripped
+    return _clean_filename_part(raw_emp, max_len=36, fallback="Company")
+
+
+def build_pdf_filenames(
+    baseline: dict[str, Any] | None,
+    job: dict[str, Any],
+    tailored: dict[str, Any],
+    lang: str,
+) -> tuple[str, str, str]:
+    """Return (company_folder, cv_filename, cover_letter_filename)."""
+    full_name = str(((baseline or {}).get("candidate") or {}).get("full_name") or "").strip()
+    cand_part = _clean_filename_part(full_name, max_len=36, fallback="Candidate")
+    company_part = clean_company_name(job, tailored)
+    cl_kind = "Personligt_Brev" if lang == "sv" else "Cover_Letter"
+    return (
+        company_part,
+        f"{cand_part}_CV_{company_part}.pdf",
+        f"{cand_part}_{cl_kind}_{company_part}.pdf",
+    )
 
 
 def _safe_http_url(raw: str) -> str:
@@ -519,20 +576,24 @@ def write_bundle_artifacts(
     job: dict[str, Any],
     tailored: dict[str, Any],
     bundle: RenderBundleResult,
+    baseline: dict[str, Any] | None = None,
+    exports_root: Path | None = None,
 ) -> dict[str, Path]:
-    """Write editable JSON/HTML and rendered PDFs into a sanitized job subfolder."""
+    """Write editable JSON/HTML and cleanly named PDFs, optionally mirroring to exports_root."""
+    lang = "sv" if str(tailored.get("language") or "en") == "sv" else "en"
+    company_part, cv_name, cl_name = build_pdf_filenames(baseline, job, tailored, lang)
     folder = Path(artifacts_root) / slugify_artifact_dir(
         int(job["id"]),
-        str(job.get("employer_raw") or job.get("employer") or ""),
+        str(tailored.get("company_name") or job.get("employer_raw") or job.get("employer") or ""),
         str(job.get("title_raw") or job.get("headline") or ""),
     )
     folder.mkdir(parents=True, exist_ok=True)
 
     json_path = folder / "tailored.json"
     cv_html_path = folder / "cv.html"
-    cv_pdf_path = folder / "cv.pdf"
+    cv_pdf_path = folder / cv_name
     cl_html_path = folder / "cover_letter.html"
-    cl_pdf_path = folder / "cover_letter.pdf"
+    cl_pdf_path = folder / cl_name
 
     json_path.write_text(json.dumps(tailored, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     cv_html_path.write_text(bundle.cv_html, encoding="utf-8")
@@ -540,7 +601,7 @@ def write_bundle_artifacts(
     cl_html_path.write_text(bundle.cl_html, encoding="utf-8")
     cl_pdf_path.write_bytes(bundle.cl_pdf)
 
-    return {
+    out = {
         "dir": folder,
         "json": json_path,
         "cv_html": cv_html_path,
@@ -548,3 +609,10 @@ def write_bundle_artifacts(
         "cl_html": cl_html_path,
         "cl_pdf": cl_pdf_path,
     }
+    if exports_root is not None:
+        exp_dir = Path(exports_root) / company_part
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        (exp_dir / cv_name).write_bytes(bundle.cv_pdf)
+        (exp_dir / cl_name).write_bytes(bundle.cl_pdf)
+        out["export_dir"] = exp_dir
+    return out

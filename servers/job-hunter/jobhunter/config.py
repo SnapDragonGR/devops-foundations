@@ -54,6 +54,10 @@ class Config:
     tg_chat_id: str
     tz: str
 
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
+
 
 def load_config(data_dir_override: Path | None = None) -> Config:
     """Load Config from environment variables with safe Slice 1 defaults."""

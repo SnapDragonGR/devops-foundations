@@ -270,7 +270,14 @@ def render_job_from_json(
         pdf_renderer=pdf_renderer,
     )
 
-    paths = write_bundle_artifacts(config.artifacts_dir, job_row, tailored, bundle)
+    paths = write_bundle_artifacts(
+        config.artifacts_dir,
+        job_row,
+        tailored,
+        bundle,
+        baseline=baseline,
+        exports_root=config.exports_dir,
+    )
     draft_id = store.record_draft_result(
         job_id=job_id,
         language=lang,

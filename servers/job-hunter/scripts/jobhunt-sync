@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# jobhunt-sync - pull rendered job-hunter PDFs from MCPC into ~/Documents/job.
+#
+#   jobhunt-sync [--verbose]
+set -euo pipefail
+
+VERBOSE=0
+if [ "${1:-}" = "-v" ] || [ "${1:-}" = "--verbose" ]; then
+    VERBOSE=1
+elif [ -n "${1:-}" ]; then
+    echo "Usage: jobhunt-sync [--verbose]" >&2
+    exit 2
+fi
+
+DEST="${JOBHUNTER_DOCS_DIR:-$HOME/Documents/job}"
+HOST="${JOBHUNTER_SSH_HOST:-mcpc}"
+REMOTE_DIR="/var/lib/job-hunter/exports"
+
+TMP_TAR="$(mktemp)"
+trap 'rm -f "$TMP_TAR"' EXIT
+
+if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" \
+    "if [ -d '$REMOTE_DIR' ]; then tar -C '$REMOTE_DIR' -czf - .; fi" \
+    > "$TMP_TAR" 2>/dev/null; then
+    if [ "$VERBOSE" -eq 1 ]; then
+        echo "MCPC unreachable via ssh host '$HOST'; skipping sync."
+    fi
+    exit 0
+fi
+
+if [ ! -s "$TMP_TAR" ]; then
+    if [ "$VERBOSE" -eq 1 ]; then
+        echo "No exported PDFs on MCPC yet ($REMOTE_DIR)."
+    fi
+    exit 0
+fi
+
+mkdir -p -- "$DEST"
+tar -C "$DEST" -xzf "$TMP_TAR" --no-same-owner --no-same-permissions
+
+if [ "$VERBOSE" -eq 1 ]; then
+    echo "Synced PDFs in $DEST:"
+    find "$DEST" -type f -name '*.pdf' | sort
+fi

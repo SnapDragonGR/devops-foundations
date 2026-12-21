@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync rendered job-hunter PDFs from MCPC into ~/Documents/job
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/devops-foundations/servers/job-hunter/scripts/jobhunt-sync

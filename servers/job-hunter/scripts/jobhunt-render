@@ -47,13 +47,14 @@ REMOTE_OUT="$(printf '%s' "$CLIP" | ssh mcpc "sudo docker exec -i job-hunter pyt
 printf '%s\n' "$REMOTE_OUT"
 
 if [ "$DOWNLOAD" -eq 1 ]; then
-    REMOTE_DIR="$(printf '%s' "$REMOTE_OUT" | python3 -B -c "
+    readarray -t REMOTE_PDFS < <(printf '%s' "$REMOTE_OUT" | python3 -B -c "
 import json, sys
-d = json.load(sys.stdin)['dir']
-print(d.replace('/data/', '/var/lib/job-hunter/', 1))
-")"
-    DEST="$HOME/Downloads/job-${JOB_ID}"
+data = json.load(sys.stdin)
+for key in ('cv_pdf', 'cl_pdf'):
+    print(data[key].replace('/data/', '/var/lib/job-hunter/', 1))
+")
+    DEST="${JOBHUNTER_DOCS_DIR:-$HOME/Documents/job}"
     mkdir -p -- "$DEST"
-    scp "mcpc:${REMOTE_DIR}/cv.pdf" "mcpc:${REMOTE_DIR}/cover_letter.pdf" "$DEST/"
+    scp "mcpc:${REMOTE_PDFS[0]}" "mcpc:${REMOTE_PDFS[1]}" "$DEST/"
     echo "Saved PDFs to $DEST"
 fi

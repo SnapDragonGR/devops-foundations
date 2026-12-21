@@ -23,6 +23,7 @@ from jobhunter.prep import TELEGRAM_INLINE_PREP_MAX, build_prep_packet
 from jobhunter.renderer import (
     build_cover_letter_context,
     build_cv_context,
+    build_pdf_filenames,
     deny_url_fetcher,
     render_application_bundle,
     slugify_artifact_dir,
@@ -359,6 +360,63 @@ class TestHybridRendererAndValidator(unittest.TestCase):
         self.assertNotIn("\n", res.data["cover_letter_paragraphs"][0])
         self.assertIn("hos Numera", res.data["cover_letter_paragraphs"][0])
 
+    def test_pdf_filenames_company_name_and_exports_mirror(self):
+        baseline = _load_baseline()
+        self.assertEqual(
+            build_pdf_filenames(baseline, {"employer_raw": "SATCUBE AB"}, {}, "en"),
+            (
+                "SATCUBE",
+                "Your_Full_Name_CV_SATCUBE.pdf",
+                "Your_Full_Name_Cover_Letter_SATCUBE.pdf",
+            ),
+        )
+        self.assertEqual(
+            build_pdf_filenames(
+                baseline,
+                {"employer_raw": "Magnusson, Pontus"},
+                {"company_name": "Numera"},
+                "sv",
+            ),
+            (
+                "Numera",
+                "Your_Full_Name_CV_Numera.pdf",
+                "Your_Full_Name_Personligt_Brev_Numera.pdf",
+            ),
+        )
+        self.assertEqual(
+            build_pdf_filenames(baseline, {"employer_raw": "Magnusson, Pontus"}, {}, "sv"),
+            (
+                "Pontus_Magnusson",
+                "Your_Full_Name_CV_Pontus_Magnusson.pdf",
+                "Your_Full_Name_Personligt_Brev_Pontus_Magnusson.pdf",
+            ),
+        )
+
+        # validate_render_payload company_name rules.
+        good = _valid_diff_dict("sv")
+        good["company_name"] = "Numera"
+        self.assertTrue(validate_render_payload(json.dumps(good), baseline).ok)
+        for label, bad_val, expect_sub in (
+            ("non_string", 42, "company_name must be a string"),
+            ("multiline", "Num\nera", "company_name must be a single line"),
+            ("traversal", "../etc", "forbidden path characters"),
+            ("slash", "a/b", "forbidden path characters"),
+        ):
+            with self.subTest(case=label):
+                bad = _valid_diff_dict("sv")
+                bad["company_name"] = bad_val
+                res_bad = validate_render_payload(json.dumps(bad), baseline)
+                self.assertFalse(res_bad.ok)
+                self.assertIn(expect_sub, " | ".join(res_bad.errors))
+
+        # build_prep_packet advertises company_name field.
+        pkt = build_prep_packet(
+            {"id": 6, "title_raw": "Drift", "employer_raw": "Magnusson, Pontus", "description_snapshot": "Linux."},
+            {},
+            baseline,
+        )
+        self.assertIn('"company_name": ""', pkt)
+
 
 class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
     def test_prep_inline_vs_txt_attachment_and_reply_to_render(self):
@@ -430,8 +488,10 @@ class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
                     )
                 )
                 self.assertEqual(store.conn.execute("SELECT status FROM jobs WHERE id = ?", (jid_short,)).fetchone()[0], "drafted")
-                self.assertEqual(tg.docs[-2][0].name, "cv.pdf")
-                self.assertEqual(tg.docs[-1][0].name, "cover_letter.pdf")
+                self.assertEqual(tg.docs[-2][0].name, "Your_Full_Name_CV_A.pdf")
+                self.assertEqual(tg.docs[-1][0].name, "Your_Full_Name_Personligt_Brev_A.pdf")
+                self.assertTrue((cfg.exports_dir / "A" / "Your_Full_Name_CV_A.pdf").exists())
+                self.assertTrue((cfg.exports_dir / "A" / "Your_Full_Name_Personligt_Brev_A.pdf").exists())
                 cl_caption = tg.docs[-1][1]
                 self.assertIn('<a href="https://example.se/apply/1">Apply / View Ad</a>', cl_caption)
                 self.assertIn("Deadline: 2027-03-31", cl_caption)
