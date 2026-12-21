@@ -133,7 +133,7 @@
     {% if skill_groups %}
     <ul class="bullets">
       {% for grp in skill_groups %}
-      <li>{{ grp.label }}: {{ grp.items | join(", ") }}</li>
+      <li>{{ grp["label"] }}: {{ grp["items"] | join(", ") }}</li>
       {% endfor %}
     </ul>
     {% else %}

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -141,6 +142,22 @@ class TestHybridRendererAndValidator(unittest.TestCase):
                 self.assertIn("#1155cc", txt)
         self.assertNotIn("subject_prefix", cl_tpl)
         self.assertNotIn("date_iso", cl_tpl)
+
+    def test_templates_avoid_jinja_dict_method_collisions(self):
+        tpl_dir = PROJECT_ROOT / "jobhunter" / "templates"
+        tag_re = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+        method_re = re.compile(
+            r"\.(?:items|keys|values|get|pop|popitem|copy|clear|update|setdefault|fromkeys)\b"
+        )
+        for tpl_path in sorted(tpl_dir.glob("*.j2")):
+            content = tpl_path.read_text(encoding="utf-8")
+            with self.subTest(template=tpl_path.name):
+                hits = [
+                    match.group(0)
+                    for tag in tag_re.findall(content)
+                    for match in method_re.finditer(tag)
+                ]
+                self.assertEqual(hits, [], f"Jinja dict-method collision in {tpl_path.name}: {hits}")
 
     def test_diff_mode_verbatim_baseline_and_default_off_gpa(self):
         baseline = _load_baseline()
