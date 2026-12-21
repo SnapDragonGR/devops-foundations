@@ -17,10 +17,22 @@ _NESTED_PARENS_RE = re.compile(r"\([^()]*\([^()]*\)[^()]*\)")
 _WORK_PERMIT_BLOCKER_RE = re.compile(
     r"(?i)(?:work\s*permit|visa|sponsorship|arbetstillstånd|uppehållstillstånd)"
 )
+_WRAPPED_NEWLINE_RE = re.compile(r"\s*[\r\n]+\s*")
+
+
+def _unwrap_control_newlines(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _WRAPPED_NEWLINE_RE.sub(" ", obj).strip()
+    if isinstance(obj, list):
+        return [_unwrap_control_newlines(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _unwrap_control_newlines(v) for k, v in obj.items()}
+    return obj
 
 
 def extract_json_object(
     raw_text: str,
+    allow_control_chars: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, bool], list[str]]:
     """Strip <think> tags and outer code fences, then parse a single JSON object."""
     errors: list[str] = []
@@ -46,16 +58,24 @@ def extract_json_object(
             "clean_json": False,
         }, ["Empty model response"]
 
+    def _try_loads(text: str) -> Any:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            if not allow_control_chars:
+                raise
+            return _unwrap_control_newlines(json.loads(text, strict=False))
+
     parsed: Any = None
     try:
-        parsed = json.loads(stripped)
+        parsed = _try_loads(stripped)
     except json.JSONDecodeError as exc:
         # Fallback: extract outermost {...} only to surface structure issues, marking clean_json=False.
         start = stripped.find("{")
         end = stripped.rfind("}")
-        if start != -1 and end > start:
+        if start != -1 and end > start and (start > 0 or end < len(stripped) - 1):
             try:
-                parsed = json.loads(stripped[start : end + 1])
+                parsed = _try_loads(stripped[start : end + 1])
                 clean_json = False
                 errors.append("Response included extra text outside the JSON object")
             except json.JSONDecodeError:
@@ -387,7 +407,7 @@ def validate_render_payload(
     baseline: dict[str, Any],
 ) -> ValidationResult:
     """Validate Gemini Notebook diff JSON for rendering (hard-reject bugs, soft-warn length)."""
-    data, flags, errors = extract_json_object(raw_text)
+    data, flags, errors = extract_json_object(raw_text, allow_control_chars=True)
     warnings: list[str] = []
     if data is None:
         return ValidationResult(

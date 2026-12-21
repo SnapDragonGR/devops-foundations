@@ -107,6 +107,7 @@ class _FakeTelegram:
     def __init__(self, file_text: str = ""):
         self.sent: list[tuple[str, dict | None, str | None]] = []
         self.docs: list[tuple[Path, str, str]] = []
+        self.doc_markups: list[dict | None] = []
         self.answers: list[tuple[str, str]] = []
         self.edits: list[tuple[int, dict | None]] = []
         self.file_text = file_text
@@ -117,6 +118,7 @@ class _FakeTelegram:
 
     def send_document(self, file_path: Path, caption: str = "", content_type: str = "application/pdf", **kwargs) -> int:
         self.docs.append((Path(file_path), caption, content_type))
+        self.doc_markups.append(kwargs.get("reply_markup"))
         return 300 + len(self.docs)
 
     def download_file_text(self, file_id: str, max_bytes: int = 524288) -> str:
@@ -329,6 +331,34 @@ class TestHybridRendererAndValidator(unittest.TestCase):
         self.assertIn("Allowed skills (use exact names in prioritize_skills):", pkt)
         self.assertIn("part-time", pkt)
 
+    def test_validate_render_payload_unwraps_terminal_wrapped_newlines(self):
+        baseline = _load_baseline()
+        wrapped = (
+            '{\n'
+            '  "language": "sv",\n'
+            '  "include_gpa": false,\n'
+            '  "greeting": "Hej Pontus och Numera,",\n'
+            '  "cv_summary": "Sistaårsstudent med fokus på\n'
+            '      Linux-drift, nätverk och säkerhet i Debian 13.",\n'
+            '  "prioritize_skills": ["Debian Linux", "Docker"],\n'
+            '  "include_fact_ids": ["exp_neocortex_1", "proj_mcpc_1"],\n'
+            '  "bullet_overrides": {},\n'
+            '  "cover_letter_paragraphs": [\n'
+            '    "Jag söker tjänsten hos\n'
+            '      Numera och arbetar med Linux och Docker.",\n'
+            '    "Engelska är mitt flytande arbetsspråk och min svenska är\n'
+            '      grundläggande men förbättras varje dag."\n'
+            '  ]\n'
+            '}'
+        )
+        res = validate_render_payload(wrapped, baseline)
+        self.assertTrue(res.ok, res.errors)
+        assert res.data is not None
+        self.assertNotIn("\n", res.data["cv_summary"])
+        self.assertIn("på Linux-drift", res.data["cv_summary"])
+        self.assertNotIn("\n", res.data["cover_letter_paragraphs"][0])
+        self.assertIn("hos Numera", res.data["cover_letter_paragraphs"][0])
+
 
 class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
     def test_prep_inline_vs_txt_attachment_and_reply_to_render(self):
@@ -339,7 +369,17 @@ class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
             with JobStore(cfg.db_path) as store:
                 filt = FilterResult(True, None, ["linux"], "sv", "Växjö", "priority", "onsite_or_unspecified", False, False)
                 jid_short, _ = store.upsert_ingested_ad(
-                    JobAd("jobtech", "1", "Junior Linux Admin", "A AB", "Kort annons om Linux och Docker.", municipality="Växjö"),
+                    JobAd(
+                        "jobtech",
+                        "1",
+                        "Junior Linux Admin",
+                        "A AB",
+                        "Kort annons om Linux och Docker.",
+                        municipality="Växjö",
+                        apply_url="https://example.se/apply/1",
+                        application_deadline="2027-03-31T23:59:59",
+                        application_email="jobs@example.se",
+                    ),
                     filt, now_utc=t0,
                 )
                 jid_long, _ = store.upsert_ingested_ad(
@@ -392,6 +432,14 @@ class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
                 self.assertEqual(store.conn.execute("SELECT status FROM jobs WHERE id = ?", (jid_short,)).fetchone()[0], "drafted")
                 self.assertEqual(tg.docs[-2][0].name, "cv.pdf")
                 self.assertEqual(tg.docs[-1][0].name, "cover_letter.pdf")
+                cl_caption = tg.docs[-1][1]
+                self.assertIn('<a href="https://example.se/apply/1">Apply / View Ad</a>', cl_caption)
+                self.assertIn("Deadline: 2027-03-31", cl_caption)
+                self.assertIn("Email: jobs@example.se", cl_caption)
+                cl_markup = tg.doc_markups[-1]
+                self.assertIsNotNone(cl_markup)
+                self.assertEqual(cl_markup["inline_keyboard"][0][0]["text"], "✅ Applied")
+                self.assertEqual(cl_markup["inline_keyboard"][0][0]["callback_data"], f"mark:{jid_short}:applied")
 
                 # Invalid reply -> clean error message back in Telegram.
                 reply_bad = {

@@ -160,6 +160,7 @@ class TelegramClient:
         caption: str = "",
         parse_mode: str = "HTML",
         content_type: str = "application/pdf",
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         if not self.bot_token:
             raise TelegramError("JOBHUNTER_TG_BOT_TOKEN is not configured")
@@ -184,6 +185,8 @@ class TelegramClient:
         if caption:
             _add_field("caption", caption[:1000])
             _add_field("parse_mode", parse_mode)
+        if reply_markup is not None:
+            _add_field("reply_markup", json.dumps(reply_markup))
 
         parts.append(
             f"--{boundary}\r\n"
@@ -326,6 +329,17 @@ def job_card_keyboard(job_id: int, status: str = "shortlisted") -> dict[str, Any
     }
 
 
+def draft_actions_keyboard(job_id: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Applied", "callback_data": f"mark:{job_id}:applied"},
+                {"text": "⏭ Skip", "callback_data": f"mark:{job_id}:skipped"},
+            ]
+        ]
+    }
+
+
 def _short_deadline(raw: str) -> str:
     val = (raw or "").strip()
     if not val:
@@ -403,6 +417,40 @@ def format_job_card(job: dict[str, Any], evaluation: dict[str, Any]) -> str:
         lines.append(f"Email: {email}")
 
     return "\n".join(lines)[:3950]
+
+
+def format_cover_letter_caption(
+    job_row: dict[str, Any],
+    lang: str,
+    cl_pages: int,
+    overflow: bool = False,
+) -> str:
+    """Format cover letter PDF caption with deadline, clickable Apply link, and email."""
+    job_id = int(job_row["id"])
+    title_esc = html.escape(str(job_row.get("title_raw") or ""))
+    emp_esc = html.escape(str(job_row.get("employer_raw") or ""))
+    lang_up = lang.upper()
+    lines = [f"<b>Cover Letter #{job_id} ({lang_up}, {cl_pages}/1p)</b> — {title_esc} ({emp_esc})"]
+
+    raw_deadline = str(job_row.get("latest_deadline") or "").strip()
+    if raw_deadline:
+        lines.append(f"Deadline: {html.escape(_short_deadline(raw_deadline))}")
+
+    apply_url = _safe_http_url(str(job_row.get("primary_apply_url") or ""))
+    web_url = _safe_http_url(str(job_row.get("primary_webpage_url") or ""))
+    link_url = apply_url or web_url
+    if link_url:
+        safe_href = html.escape(link_url, quote=True)
+        lines.append(f'<a href="{safe_href}">Apply / View Ad</a>')
+
+    email = html.escape(str(job_row.get("application_email") or "").strip())
+    if email:
+        lines.append(f"Email: {email}")
+
+    if overflow:
+        lines.append("⚠️ Page overflow — review before sending")
+
+    return "\n".join(lines)[:1000]
 
 
 def format_deadline_refresh_ping(job: dict[str, Any]) -> str:

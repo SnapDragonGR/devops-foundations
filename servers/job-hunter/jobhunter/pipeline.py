@@ -26,6 +26,8 @@ from .sources import SourceAdapter
 from .telegram import (
     TelegramClient,
     TelegramError,
+    draft_actions_keyboard,
+    format_cover_letter_caption,
     format_deadline_refresh_ping,
     format_job_card,
     job_card_keyboard,
@@ -294,12 +296,16 @@ def render_job_from_json(
         extra = ("\n" + "\n".join(notes)) if notes else ""
 
         cv_cap = f"<b>CV #{job_id} ({lang_up}, {bundle.cv_pages}/2p)</b> — {title_esc} ({emp_esc}){extra}"
-        cl_cap = f"<b>Cover Letter #{job_id} ({lang_up}, {bundle.cl_pages}/1p)</b> — {title_esc} ({emp_esc})"
-        if bundle.overflow:
-            cl_cap += "\n⚠️ Page overflow — review before sending"
+        cl_cap = format_cover_letter_caption(
+            job_row, lang, bundle.cl_pages, overflow=bundle.overflow
+        )
         try:
             tg.send_document(paths["cv_pdf"], caption=cv_cap)
-            tg.send_document(paths["cl_pdf"], caption=cl_cap)
+            tg.send_document(
+                paths["cl_pdf"],
+                caption=cl_cap,
+                reply_markup=draft_actions_keyboard(job_id),
+            )
             tg_msg_id = job_row.get("tg_message_id")
             if isinstance(tg_msg_id, int) and tg_msg_id > 0:
                 tg.edit_message_reply_markup(
