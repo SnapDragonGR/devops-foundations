@@ -416,6 +416,23 @@ def validate_render_payload(
     if "include_gpa" in data and not isinstance(data.get("include_gpa"), bool):
         errors.append("include_gpa must be a boolean (true or false)")
 
+    if "greeting" in data and data.get("greeting") is not None:
+        raw_greet = data.get("greeting")
+        if not isinstance(raw_greet, str):
+            errors.append("greeting must be a string")
+        else:
+            greet_str = raw_greet.strip()
+            if greet_str:
+                if "\n" in greet_str or "\r" in greet_str:
+                    errors.append("greeting must be a single line")
+                if len(greet_str) > 120:
+                    errors.append(f"greeting exceeds 120 chars (got {len(greet_str)})")
+                md_hits = find_markdown_tokens(greet_str)
+                if md_hits:
+                    errors.append(f"greeting contains markdown tokens: {', '.join(md_hits)}")
+                if _has_nested_parens(greet_str):
+                    errors.append("greeting contains nested or double parentheses")
+
     unheld_terms = _active_unheld_terms(baseline)
     valid_ids = _valid_fact_ids(baseline)
     allowed_low = {

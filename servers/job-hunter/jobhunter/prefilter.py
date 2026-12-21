@@ -133,7 +133,8 @@ _EARLY_KEYWORD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _REMOTE_RE = re.compile(
     r"\b(?:fully\s+remote|100%\s*remote|remote\s+work|remote\s+(?:position|role|job)|"
-    r"work\s+from\s+home|100%\s*distans|helt\s+på\s+distans|distansarbete)\b",
+    r"work\s+from\s+home|100%\s*distans|helt\s+på\s+distans|distansarbete|"
+    r"(?:arbeta|jobba)\s+på\s+distans|på\s+distans\s+var\s+som\s+helst)\b",
     re.IGNORECASE,
 )
 _HYBRID_RE = re.compile(

@@ -266,6 +266,69 @@ class TestHybridRendererAndValidator(unittest.TestCase):
             for key in ("json", "cv_html", "cv_pdf", "cl_html", "cl_pdf"):
                 self.assertTrue(paths[key].exists())
 
+    def test_greeting_override_sole_prop_flip_validation_and_prep_packet(self):
+        baseline = _load_baseline()
+
+        # Custom greeting override kept verbatim, auto-comma when trailing punctuation omitted.
+        d_custom = _valid_diff_dict("sv")
+        d_custom["greeting"] = "Hej Pontus och Numera,"
+        ctx1 = build_cover_letter_context(
+            baseline, d_custom, {"id": 6, "employer_raw": "Magnusson, Pontus"}, "sv", "2026-12-21"
+        )
+        self.assertEqual(ctx1["greeting"], "Hej Pontus och Numera,")
+
+        d_nocomma = _valid_diff_dict("sv")
+        d_nocomma["greeting"] = "Hej Numera"
+        ctx2 = build_cover_letter_context(
+            baseline, d_nocomma, {"id": 6, "employer_raw": "Magnusson, Pontus"}, "sv", "2026-12-21"
+        )
+        self.assertEqual(ctx2["greeting"], "Hej Numera,")
+
+        # Sole-proprietor flip fallback when greeting is omitted/empty; AB unchanged.
+        d_empty = _valid_diff_dict("sv")
+        d_empty["greeting"] = ""
+        ctx_flip = build_cover_letter_context(
+            baseline, d_empty, {"id": 6, "employer_raw": "Magnusson, Pontus"}, "sv", "2026-12-21"
+        )
+        self.assertEqual(ctx_flip["greeting"], "Hej Pontus Magnusson,")
+
+        ctx_ab = build_cover_letter_context(
+            baseline, d_empty, {"id": 7, "employer_raw": "Exempel AB"}, "sv", "2026-12-21"
+        )
+        self.assertEqual(ctx_ab["greeting"], "Hej Exempel AB,")
+
+        # validate_render_payload greeting validation.
+        res_ok = validate_render_payload(json.dumps(d_custom), baseline)
+        self.assertTrue(res_ok.ok, res_ok.errors)
+
+        for label, bad_val, expect_sub in (
+            ("non_string", 123, "greeting must be a string"),
+            ("multiline", "Hej\nPontus", "greeting must be a single line"),
+            ("markdown", "Hej **Pontus**", "greeting contains markdown tokens"),
+            ("too_long", "Hej " + ("A" * 125), "greeting exceeds 120 chars"),
+        ):
+            with self.subTest(case=label):
+                bad = _valid_diff_dict("sv")
+                bad["greeting"] = bad_val
+                res_bad = validate_render_payload(json.dumps(bad), baseline)
+                self.assertFalse(res_bad.ok)
+                self.assertIn(expect_sub, " | ".join(res_bad.errors))
+
+        # build_prep_packet includes greeting field, Allowed skills, and part-time accuracy rule.
+        pkt = build_prep_packet(
+            {
+                "id": 6,
+                "title_raw": "Driftansvarig",
+                "employer_raw": "Magnusson, Pontus",
+                "description_snapshot": "Linux och Docker.",
+            },
+            {},
+            baseline,
+        )
+        self.assertIn('"greeting": ""', pkt)
+        self.assertIn("Allowed skills (use exact names in prioritize_skills):", pkt)
+        self.assertIn("part-time", pkt)
+
 
 class TestHybridPrepAndTelegramRoundTrip(unittest.TestCase):
     def test_prep_inline_vs_txt_attachment_and_reply_to_render(self):

@@ -220,6 +220,30 @@ class TestPrefilterKeywordsAndTags(unittest.TestCase):
         self.assertEqual(remote.work_mode, "remote")
         self.assertEqual(remote.location_tier, "priority")
 
+        sv_remote = prefilter_ad(
+            _make_ad(
+                municipality="",
+                region="",
+                description=(
+                    "Linux-servrar och Docker. Du väljer själv om du vill arbeta på distans "
+                    "var som helst i Sverige, på kontoret i Sundsvall eller kombinera båda."
+                ),
+            )
+        )
+        self.assertTrue(sv_remote.accepted)
+        self.assertEqual(sv_remote.work_mode, "remote")
+        self.assertEqual(sv_remote.location_tier, "priority")
+
+        sv_hybrid = prefilter_ad(
+            _make_ad(
+                municipality="Umeå",
+                region="Västerbottens län",
+                description="Linux-drift med möjlighet att arbeta delvis på distans.",
+            )
+        )
+        self.assertTrue(sv_hybrid.accepted)
+        self.assertEqual(sv_hybrid.work_mode, "hybrid")
+
     def test_fluent_swedish_and_b_license_tags(self):
         ad = _make_ad(
             description="Vi arbetar med Linux. Du talar flytande svenska och har B-körkort.",

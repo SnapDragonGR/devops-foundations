@@ -52,6 +52,9 @@ def build_prep_packet(
     fit_score = eval_data.get("fit_score") or job_row.get("fit_score") or "?"
 
     unheld = ", ".join(str(x) for x in (baseline.get("unheld_tech_watch") or []))
+    allowed_skills = ", ".join(
+        str(s).strip() for s in (baseline.get("allowed_skills") or []) if str(s).strip()
+    )
     facts_lines = _fact_catalog(baseline)
 
     lines = [
@@ -84,7 +87,8 @@ def build_prep_packet(
         "- Set include_gpa to false unless the ad explicitly asks for GPA, grades, or transcripts.",
         f"- NEVER claim unheld skills ({unheld or 'Terraform, Kubernetes, AWS, Azure, GCP'}) in cv_summary or bullet_overrides.",
         "- Honest Swedish phrasing if language is 'sv': English fluent working language, Swedish basic and improving.",
-        "- Do NOT start cover_letter_paragraphs[0] with 'Hej ...' / 'Dear ...' or end with a sign-off (template adds both).",
+        '- Do NOT start cover_letter_paragraphs[0] with \'Hej ...\' / \'Dear ...\' or end with a sign-off. Use optional "greeting" only when the Platsbanken employer name is awkward (e.g., "Lastname, Firstname" -> "Hej Pontus och Numera,"); otherwise leave "greeting": "".',
+        "- Keep work hours and part-time vs full-time strictly accurate to the baseline facts (never write full-time/heltid for part-time roles).",
         "- No Markdown (** __ ` # |), no ((double)) or nested parentheses.",
         "- Keep bullet_overrides to 0-3 tweaked bullets max; untouched fact_ids render my exact baseline verbatim.",
         "- Reply with ONE valid JSON object ONLY matching the schema below:",
@@ -92,6 +96,7 @@ def build_prep_packet(
         "{",
         f'  "language": "{ad_lang if ad_lang in ("en", "sv") else "en"}",',
         '  "include_gpa": false,',
+        '  "greeting": "",',
         '  "cv_summary": "3-4 plain sentences tailored to this role.",',
         '  "prioritize_skills": ["skill1", "skill2", "skill3"],',
         '  "include_fact_ids": ["exp_neocortex_1", "proj_mcpc_1"],',
@@ -99,6 +104,11 @@ def build_prep_packet(
         '  "cover_letter_paragraphs": ["Paragraph 1.", "Paragraph 2.", "Paragraph 3."]',
         "}",
         "",
+        *(
+            [f"Allowed skills (use exact names in prioritize_skills): {allowed_skills}", ""]
+            if allowed_skills
+            else []
+        ),
         "--- AVAILABLE FACT IDS ---",
         *facts_lines,
         "",

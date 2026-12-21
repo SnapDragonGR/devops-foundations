@@ -99,7 +99,14 @@ def build_stage1_messages(
         "- NEVER list work permit/visa sponsorship as a blocker (EU Varaktigt bosatt).\n"
         "- NEVER list B driving license (B-körkort) as a blocker (candidate holds it).\n"
         "- Be calibrated: 8-10 = strong early-career infra/ops match, 6-7 = plausible stretch/worth reviewing, "
-        "1-5 = poor match (wrong stack, heavy senior requirements, or hard blockers)."
+        "1-5 = poor match (wrong stack, heavy senior requirements, or hard blockers).\n"
+        '- Distinguish hard senior blockers (mandatory 4+ years, architect/lead scope, enterprise Windows/Cisco stack mismatch) '
+        'from soft or flexible phrasing ("några år", "vi tror att du...", "deltid går att diskutera", '
+        '"vem du är väger tyngre än ditt CV"). When the core Linux/Docker/networking/automation stack matches strongly '
+        "and the ad signals flexibility, part-time option, or attitude-over-CV, score 7+ so the candidate sees it.\n"
+        "- Only penalize Swedish heavily when fluent Swedish is explicitly required (fluent_swedish_phrase_detected is true "
+        "or customer-facing Swedish consulting); when fluent_swedish_phrase_detected is false and the technical stack fits "
+        "strongly, list Swedish in gap_bullets without dropping a strong match below 7."
     )
 
     profile_summary = {

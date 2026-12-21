@@ -362,6 +362,8 @@ class TestOpenAICompatClient(unittest.TestCase):
         s1_sys = build_stage1_messages(ad, filt, baseline)[0]["content"]
         self.assertIn("ENGLISH even when the job ad is in Swedish", s1_sys)
         self.assertIn("MAXIMUM 3 items", s1_sys)
+        self.assertIn("några år", s1_sys)
+        self.assertIn("fluent_swedish_phrase_detected is false", s1_sys)
 
         s2_msgs = build_stage2_messages(ad, baseline, "sv", _valid_stage1_dict("sv", 8))
         s2_sys = s2_msgs[0]["content"]

@@ -42,6 +42,7 @@ LABELS: dict[str, dict[str, str]] = {
 }
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SOLE_PROP_EMPLOYER_RE = re.compile(r"^([A-ZÅÄÖ][a-zåäö-]+),\s*([A-ZÅÄÖ][a-zåäö-]+)$")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _LEADING_GREETING_RE = re.compile(
     r"^(?:hej(?:\s+[^,!\n]{1,60})?|dear(?:\s+[^,!\n]{1,60})?|hello(?:\s+[^,!\n]{1,60})?|hi(?:\s+[^,!\n]{1,60})?)[,!]\s*",
@@ -87,6 +88,13 @@ def slugify_artifact_dir(job_id: int, employer: str, title: str) -> str:
     max_slug = max(8, 60 - len(prefix))
     slug = slug[:max_slug].rstrip("-") or "role"
     return f"{prefix}{slug}"
+
+
+def _normalize_employer_for_greeting(employer: str) -> str:
+    m = _SOLE_PROP_EMPLOYER_RE.match((employer or "").strip())
+    if m:
+        return f"{m.group(2)} {m.group(1)}"
+    return (employer or "").strip()
 
 
 def _safe_http_url(raw: str) -> str:
@@ -296,7 +304,9 @@ def build_cv_context(
     education_entries: list[dict[str, Any]] = []
     for edu in baseline.get("education") or []:
         program = str(edu.get(f"program_{use_lang}") or edu.get("program_en") or "").strip()
-        institution = str(edu.get("institution") or "").strip()
+        institution = str(
+            edu.get(f"institution_{use_lang}") or edu.get("institution") or ""
+        ).strip()
         period = str(edu.get(f"period_{use_lang}") or edu.get("period_en") or "").strip()
         header_line = " | ".join(p for p in (program, institution, period) if p)
 
@@ -410,6 +420,15 @@ def build_cover_letter_context(
         if str(p).strip()
     ]
     cleaned_paras = _strip_duplicate_signoff(_strip_duplicate_greeting(raw_paras))
+    custom_greeting = str(tailored.get("greeting") or "").strip()
+    if custom_greeting:
+        if custom_greeting[-1] not in ",!:":
+            custom_greeting += ","
+        greeting = custom_greeting
+    else:
+        greeting = labels["greeting_tpl"].format(
+            employer=_normalize_employer_for_greeting(employer)
+        )
 
     return {
         "lang": use_lang,
@@ -418,7 +437,7 @@ def build_cover_letter_context(
         "candidate": _candidate_context(baseline, use_lang),
         "date_iso": today_iso,
         "employer": employer,
-        "greeting": labels["greeting_tpl"].format(employer=employer),
+        "greeting": greeting,
         "paragraphs": cleaned_paras,
     }
 
