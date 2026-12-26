@@ -886,10 +886,15 @@ def cmd_arr_config(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any
         if not isinstance(idx, dict):
             continue
         cats: Any = None
+        min_seeders: int | None = None
         for fld in idx.get("fields") or []:
-            if isinstance(fld, dict) and fld.get("name") == "categories":
+            if not isinstance(fld, dict):
+                continue
+            fname = fld.get("name")
+            if fname == "categories":
                 cats = fld.get("value")
-                break
+            elif fname == "minimumSeeders":
+                min_seeders = _as_int(fld.get("value"))
         out_idxs.append(
             {
                 "id": idx.get("id"),
@@ -900,6 +905,7 @@ def cmd_arr_config(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any
                 "protocol": idx.get("protocol"),
                 "priority": idx.get("priority"),
                 "categories": cats,
+                "minimum_seeders": min_seeders,
             }
         )
 
@@ -1620,7 +1626,8 @@ def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
     statuses = http_get(f"{base}/api/v1/indexerstatus", hdr)
     tags_raw = http_get(f"{base}/api/v1/tag", hdr)
     apps_raw = http_get(f"{base}/api/v1/applications", hdr)
-    if not all(isinstance(x, list) for x in (idxs, statuses, tags_raw, apps_raw)):
+    app_profiles_raw = http_get(f"{base}/api/v1/appprofile", hdr)
+    if not all(isinstance(x, list) for x in (idxs, statuses, tags_raw, apps_raw, app_profiles_raw)):
         raise DiagError("Unexpected response from prowlarr indexer API")
 
     tag_map = {
@@ -1697,7 +1704,25 @@ def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
             }
         )
 
-    return {"total_count": len(out), "indexers": out, "applications": apps_out}
+    app_profiles_out = [
+        {
+            "id": _as_int(ap.get("id")),
+            "name": ap.get("name"),
+            "enableRss": _as_bool(ap.get("enableRss")),
+            "enableAutomaticSearch": _as_bool(ap.get("enableAutomaticSearch")),
+            "enableInteractiveSearch": _as_bool(ap.get("enableInteractiveSearch")),
+            "minimumSeeders": _as_int(ap.get("minimumSeeders")),
+        }
+        for ap in app_profiles_raw
+        if isinstance(ap, dict)
+    ]
+
+    return {
+        "total_count": len(out),
+        "indexers": out,
+        "applications": apps_out,
+        "app_profiles": app_profiles_out,
+    }
 
 
 def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, Any]:

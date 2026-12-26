@@ -358,6 +358,7 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
                                 {"name": "baseUrl", "value": "http://prowlarr:9696/10/?passkey=example_tracker_passkey_001"},
                                 {"name": "apiKey", "value": "example_prowlarr_api_key_01"},
                                 {"name": "categories", "value": [2000, 2040]},
+                                {"name": "minimumSeeders", "value": 5},
                             ],
                         }
                     ]
@@ -491,6 +492,17 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
                             ],
                         }
                     ]
+                if url.endswith("/api/v1/appprofile"):
+                    return [
+                        {
+                            "id": 1,
+                            "name": "Standard",
+                            "enableRss": True,
+                            "enableAutomaticSearch": True,
+                            "enableInteractiveSearch": True,
+                            "minimumSeeders": 5,
+                        }
+                    ]
                 raise AssertionError(f"Unexpected URL: {url}")
 
             ac = diag.dispatch(["arr-config", "radarr"], env=env, http_get=fake_http)
@@ -498,6 +510,7 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
             self.assertNotIn("example_qbit_pass_value_001", ac)
             ac_data = json.loads(ac)
             self.assertEqual(ac_data["indexers"][0]["categories"], [2000, 2040])
+            self.assertEqual(ac_data["indexers"][0]["minimum_seeders"], 5)
             self.assertEqual(
                 ac_data["quality_definitions"],
                 [
@@ -556,11 +569,25 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
                     }
                 ],
             )
+            self.assertEqual(
+                pi_data["app_profiles"],
+                [
+                    {
+                        "id": 1,
+                        "name": "Standard",
+                        "enableRss": True,
+                        "enableAutomaticSearch": True,
+                        "enableInteractiveSearch": True,
+                        "minimumSeeders": 5,
+                    }
+                ],
+            )
 
             for bad_suffix, cmd_args in (
                 ("/api/v3/qualitydefinition", ["arr-config", "radarr"]),
                 ("/api/v1/tag", ["prowlarr-indexers"]),
                 ("/api/v1/applications", ["prowlarr-indexers"]),
+                ("/api/v1/appprofile", ["prowlarr-indexers"]),
             ):
                 def bad_http(url: str, hdr: dict | None, suffix: str = bad_suffix):
                     if url.endswith(suffix):
