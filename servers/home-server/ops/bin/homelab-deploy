@@ -16,6 +16,8 @@ export HOME="${HOME:-/root}"
 
 readonly REPO="/home/gleb/devops-foundations"
 readonly OPS_DIR="$REPO/servers/home-server/ops"
+readonly RECYCLARR_SRC="$REPO/servers/home-server/recyclarr/recyclarr.yml"
+readonly RECYCLARR_DST="/srv/media/config/recyclarr/recyclarr.yml"
 readonly DEPLOY_LOCK="/run/homelab-deploy.lock"
 readonly UPDATE_LOCK="/run/homelab-update.lock"
 
@@ -36,6 +38,7 @@ usage() {
 Usage:
   sudo homelab-deploy ops [flags]
   sudo homelab-deploy compose [flags] <service...>
+  sudo homelab-deploy recyclarr [flags]
   sudo homelab-deploy restart [flags] <service>
 
 Flags:
@@ -49,7 +52,7 @@ Flags:
   -h, --help      Show this help
 
 Backups:
-  ops/compose take one shared 'pre-change' snapshot (auto-skipped if a settings
+  ops/compose/recyclarr take one shared 'pre-change' snapshot (auto-skipped if a settings
   snapshot is <60m old). Simple 'restart' skips backups unless --with-backup is set.
 EOF
 }
@@ -483,6 +486,66 @@ cmd_compose() {
     log "homelab-deploy compose completed successfully."
 }
 
+cmd_recyclarr() {
+    local render_bin tmp_cfg bak_cfg
+
+    if [ -x /usr/local/bin/homelab-recyclarr-render ]; then
+        render_bin="/usr/local/bin/homelab-recyclarr-render"
+    elif [ -x "$SCRIPT_DIR/homelab-recyclarr-render" ]; then
+        render_bin="$SCRIPT_DIR/homelab-recyclarr-render"
+    else
+        die "Missing executable homelab-recyclarr-render (run: sudo homelab-deploy ops)."
+    fi
+
+    [ -f "$RECYCLARR_SRC" ] || die "Repo Recyclarr config not found: $RECYCLARR_SRC"
+    [ -f "$RECYCLARR_DST" ] || die "Live Recyclarr config not found: $RECYCLARR_DST"
+    is_service_running recyclarr || die "Container 'recyclarr' is not running."
+
+    tmp_cfg="$(mktemp /tmp/recyclarr-render.XXXXXX.yml)"
+    if ! "$render_bin" --template "$RECYCLARR_SRC" --live "$RECYCLARR_DST" --output "$tmp_cfg"; then
+        rm -f -- "$tmp_cfg"
+        die "Recyclarr config validation/render failed; live config untouched."
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] Validated $RECYCLARR_SRC merged with live base_url/api_key (0 tabs, valid YAML)."
+        run_step0_backup "pre-change"
+        log "[dry-run] Would install $RECYCLARR_DST, run recyclarr sync --preview, then recyclarr sync."
+        rm -f -- "$tmp_cfg"
+        run_post_smoke_test 0
+        return 0
+    fi
+
+    run_step0_backup "pre-change"
+
+    bak_cfg="$(mktemp /tmp/recyclarr-prev.XXXXXX.yml)"
+    cp -a -- "$RECYCLARR_DST" "$bak_cfg"
+
+    if ! "$render_bin" --template "$RECYCLARR_SRC" --live "$bak_cfg" --output "$RECYCLARR_DST"; then
+        rm -f -- "$tmp_cfg" "$bak_cfg"
+        die "Failed installing rendered Recyclarr config; live config untouched."
+    fi
+    rm -f -- "$tmp_cfg"
+
+    log "Running recyclarr sync --preview..."
+    if ! docker exec recyclarr recyclarr sync --preview; then
+        cp -a -- "$bak_cfg" "$RECYCLARR_DST" || true
+        rm -f -- "$bak_cfg"
+        die "recyclarr sync --preview failed; reverted $RECYCLARR_DST."
+    fi
+
+    log "Running recyclarr sync..."
+    if ! docker exec recyclarr recyclarr sync; then
+        cp -a -- "$bak_cfg" "$RECYCLARR_DST" || true
+        rm -f -- "$bak_cfg"
+        die "recyclarr sync failed; reverted $RECYCLARR_DST."
+    fi
+
+    rm -f -- "$bak_cfg"
+    run_post_smoke_test 0
+    log "homelab-deploy recyclarr completed successfully."
+}
+
 cmd_restart() {
     local svc proj file gluetun_touched=0
     local -a vpn_deps=()
@@ -620,6 +683,10 @@ case "$subcmd" in
         ;;
     compose)
         cmd_compose "${positional[@]}"
+        ;;
+    recyclarr)
+        [ "${#positional[@]}" -eq 0 ] || die "Unexpected arguments for recyclarr: ${positional[*]}"
+        cmd_recyclarr
         ;;
     restart)
         cmd_restart "${positional[@]}"

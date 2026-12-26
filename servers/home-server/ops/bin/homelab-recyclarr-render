@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""homelab-recyclarr-render - merge repo recyclarr.yml with live endpoints/secrets.
+
+Validates strict YAML formatting (2-space indentation, no tabs, no CR, no trailing
+whitespace, trailing newline) and preserves each instance's live base_url and api_key
+(including !secret references verbatim) without ever printing secret values.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+from typing import Any
+
+import yaml
+
+
+SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+SAFE_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:/-]+$")
+SECTION_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*$")
+INSTANCE_LINE_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
+ENDPOINT_KEY_RE = re.compile(r"^    (base_url|api_key):.*$")
+REQUIRED_SECTIONS = ("radarr", "sonarr")
+PRESERVED_KEYS = ("base_url", "api_key")
+CHECKED_DATA_KEYS = ("quality_definition", "quality_profiles", "custom_formats")
+
+
+class RenderError(RuntimeError):
+    """Fail-closed Recyclarr validation or render error."""
+
+
+@dataclass(frozen=True)
+class SecretRef:
+    """Preserves a Recyclarr !secret scalar reference verbatim."""
+
+    name: str
+
+
+class _SecretLoader(yaml.SafeLoader):
+    """SafeLoader subclass that allows only scalar !secret tags."""
+
+
+def _construct_secret(loader: yaml.Loader, node: yaml.Node) -> SecretRef:
+    if not isinstance(node, yaml.ScalarNode):
+        raise RenderError("!secret tag must be a scalar value")
+    raw_name = loader.construct_scalar(node)
+    if not isinstance(raw_name, str) or not SECRET_NAME_RE.fullmatch(raw_name):
+        raise RenderError("Invalid !secret reference name")
+    return SecretRef(raw_name)
+
+
+_SecretLoader.add_constructor("!secret", _construct_secret)
+
+
+def validate_yaml_text(text: str, *, label: str = "YAML") -> dict[str, Any]:
+    """Validate formatting invariants and parse with _SecretLoader."""
+    if not text:
+        raise RenderError(f"{label} is empty")
+    if "\r" in text:
+        raise RenderError(f"{label} contains CR line endings")
+    if "\t" in text:
+        raise RenderError(f"{label} contains tab characters")
+    if not text.endswith("\n"):
+        raise RenderError(f"{label} must end with a trailing newline")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if line != line.rstrip(" \t"):
+            raise RenderError(f"{label} has trailing whitespace on line {lineno}")
+
+    try:
+        parsed = yaml.load(text, Loader=_SecretLoader)
+    except (yaml.YAMLError, RenderError) as exc:
+        raise RenderError(f"{label} failed to parse: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise RenderError(f"{label} root must be a YAML mapping")
+    for section in REQUIRED_SECTIONS:
+        sec_val = parsed.get(section)
+        if not isinstance(sec_val, dict) or not sec_val:
+            raise RenderError(f"{label} missing non-empty '{section}' mapping")
+        for inst_name, inst_cfg in sec_val.items():
+            if not isinstance(inst_name, str) or not isinstance(inst_cfg, dict):
+                raise RenderError(f"{label} invalid instance under '{section}'")
+    return parsed
+
+
+def _load_yaml_file(path: Path, *, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise RenderError(f"{label} file not found: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RenderError(f"Failed reading {label}: {exc}") from exc
+    try:
+        parsed = yaml.load(raw, Loader=_SecretLoader)
+    except (yaml.YAMLError, RenderError) as exc:
+        raise RenderError(f"{label} failed to parse: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RenderError(f"{label} root must be a YAML mapping")
+    return parsed
+
+
+def _validate_endpoint_value(value: Any, *, key: str, section: str, instance: str) -> SecretRef | str:
+    if isinstance(value, SecretRef):
+        return value
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    raise RenderError(f"Live config missing valid '{key}' for {section}.{instance}")
+
+
+def extract_live_endpoints(
+    live_path: Path,
+    template_data: dict[str, Any],
+) -> dict[tuple[str, str], tuple[SecretRef | str, SecretRef | str]]:
+    """Extract base_url and api_key (or !secret refs) for each template instance."""
+    live_data = _load_yaml_file(live_path, label="live config")
+    endpoints: dict[tuple[str, str], tuple[SecretRef | str, SecretRef | str]] = {}
+
+    for section in REQUIRED_SECTIONS:
+        tmpl_sec = template_data.get(section)
+        live_sec = live_data.get(section)
+        if not isinstance(tmpl_sec, dict) or not isinstance(live_sec, dict):
+            raise RenderError(f"Live config missing '{section}' mapping")
+        for instance in tmpl_sec:
+            live_inst = live_sec.get(instance)
+            if not isinstance(live_inst, dict):
+                raise RenderError(f"Live config missing instance '{section}.{instance}'")
+            base_url = _validate_endpoint_value(
+                live_inst.get("base_url"),
+                key="base_url",
+                section=section,
+                instance=instance,
+            )
+            auth_ref = _validate_endpoint_value(
+                live_inst.get("api_key"),
+                key=PRESERVED_KEYS[1],
+                section=section,
+                instance=instance,
+            )
+            endpoints[(section, instance)] = (base_url, auth_ref)
+
+    return endpoints
+
+
+def _format_yaml_value(val: SecretRef | str) -> str:
+    if isinstance(val, SecretRef):
+        return f"!secret {val.name}"
+    if isinstance(val, str):
+        if SAFE_URL_RE.fullmatch(val):
+            return val
+        return json.dumps(val, ensure_ascii=False)
+    raise RenderError("Unsupported endpoint value type")
+
+
+def render_config(
+    template_text: str,
+    live_endpoints: dict[tuple[str, str], tuple[SecretRef | str, SecretRef | str]],
+) -> str:
+    """Replace base_url/api_key lines with live values and re-validate output."""
+    template_data = validate_yaml_text(template_text, label="template")
+    replaced: dict[tuple[str, str], set[str]] = {k: set() for k in live_endpoints}
+
+    section: str | None = None
+    instance: str | None = None
+    out_lines: list[str] = []
+
+    for line in template_text.splitlines():
+        stripped = line.lstrip(" ")
+        if stripped and not stripped.startswith("#"):
+            sec_match = SECTION_LINE_RE.match(line)
+            inst_match = INSTANCE_LINE_RE.match(line)
+            ep_match = ENDPOINT_KEY_RE.match(line)
+
+            if sec_match:
+                section = sec_match.group(1)
+                instance = None
+            elif inst_match and section is not None:
+                instance = inst_match.group(1)
+            elif ep_match and section is not None and instance is not None:
+                pair = (section, instance)
+                if pair in live_endpoints:
+                    key = ep_match.group(1)
+                    base_url, auth_ref = live_endpoints[pair]
+                    target_val = base_url if key == "base_url" else auth_ref
+                    line = f"    {key}: {_format_yaml_value(target_val)}"
+                    replaced[pair].add(key)
+
+        out_lines.append(line)
+
+    for pair, seen_keys in replaced.items():
+        missing = [k for k in PRESERVED_KEYS if k not in seen_keys]
+        if missing:
+            raise RenderError(
+                f"Template did not replace {', '.join(missing)} for {pair[0]}.{pair[1]}"
+            )
+
+    rendered = "\n".join(out_lines) + "\n"
+    rendered_data = validate_yaml_text(rendered, label="rendered config")
+
+    for (section, instance), (exp_url, exp_key) in live_endpoints.items():
+        rend_inst = rendered_data[section][instance]
+        if rend_inst.get("base_url") != exp_url:
+            raise RenderError(f"Rendered base_url mismatch for {section}.{instance}")
+        if rend_inst.get("api_key") != exp_key:
+            raise RenderError(f"Rendered api_key mismatch for {section}.{instance}")
+        tmpl_inst = template_data[section][instance]
+        for data_key in CHECKED_DATA_KEYS:
+            if rend_inst.get(data_key) != tmpl_inst.get(data_key):
+                raise RenderError(
+                    f"Rendered '{data_key}' mismatch for {section}.{instance}"
+                )
+
+    return rendered
+
+
+def atomic_write_preserving_metadata(output_path: Path, content: str, metadata_src: Path) -> None:
+    """Atomically write output_path preserving mode (and uid/gid when root) from metadata_src."""
+    src_stat = metadata_src.stat()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".recyclarr-render.", suffix=".tmp", dir=str(output_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, stat.S_IMODE(src_stat.st_mode))
+        if os.geteuid() == 0:
+            os.chown(tmp_path, src_stat.st_uid, src_stat.st_gid)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="homelab-recyclarr-render",
+        description="Render validated recyclarr.yml preserving live base_url and api_key lines.",
+    )
+    parser.add_argument("--template", required=True, help="Path to repo recyclarr.yml template")
+    parser.add_argument("--live", required=True, help="Path to live recyclarr.yml on MCPC")
+    parser.add_argument("--output", required=True, help="Destination path (atomic replace)")
+    args = parser.parse_args(argv)
+
+    template_path = Path(args.template)
+    live_path = Path(args.live)
+    output_path = Path(args.output)
+
+    try:
+        if not template_path.is_file():
+            raise RenderError(f"Template file not found: {template_path}")
+        try:
+            template_text = template_path.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RenderError(f"Failed reading template: {exc}") from exc
+
+        template_data = validate_yaml_text(template_text, label="template")
+        live_endpoints = extract_live_endpoints(live_path, template_data)
+        rendered = render_config(template_text, live_endpoints)
+        atomic_write_preserving_metadata(output_path, rendered, live_path)
+    except RenderError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"ERROR: I/O failure: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"OK: rendered {len(live_endpoints)} Recyclarr instance(s) cleanly.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
