@@ -145,7 +145,7 @@ homelab-agent — read-only views of MCPC (plus local-only legacy maintenance).
   drift                           uncommitted file names in Gleb's MCPC repo
   checksum <name>                 sha256 of /usr/local/bin/homelab-<name>
   recyclarr-config                projected Recyclarr profiles & custom formats
-  arr-config <radarr|sonarr>      projected quality profiles, clients, indexers, health
+  arr-config <radarr|sonarr>      projected quality profiles, sizes, clients, indexers, health
   radarr-library                  projected Radarr movies, profiles & mediaInfo
   sonarr-library                  projected Sonarr series & profile summary
   sonarr-episodes <id> [season]   projected Sonarr episode files & mediaInfo
@@ -156,7 +156,7 @@ homelab-agent — read-only views of MCPC (plus local-only legacy maintenance).
   jellyfin-transcodes [1-10]      structured summary of recent FFmpeg transcode logs
   media-list [subdir]             list entries under /srv/media/data/media
   media-probe <relpath>           ffprobe stream/subtitle summary + sidecars
-  prowlarr-indexers               projected Prowlarr indexer status (no URLs/keys)
+  prowlarr-indexers               projected Prowlarr indexers, tags & app sync (no URLs/keys)
 
 Local-only legacy commands (rejected over remote SSH gate):
   restart <container>             restart one allowed app (max 3/hour)

@@ -117,6 +117,17 @@ radarr:
     quality_definition:
       type: movie
       preferred_ratio: 0.5
+      qualities:
+        - name: Bluray-1080p
+          min: 8
+          preferred: 45
+          max: 180
+        - name: WEBDL-1080p
+          preferred: unlimited
+          max: UNLIMITED
+        - name: WEBRip-1080p
+          min: true
+          preferred: 35
     quality_profiles:
       - name: HD Bluray + WEB
         reset_unmatched_scores:
@@ -124,8 +135,8 @@ radarr:
         upgrade:
           allowed: true
           until_quality: Bluray-1080p
-          until_score: 10000
-        min_format_score: 0
+          until_score: 0
+        min_format_score: -200
         score_set: default
         qualities:
           - name: Bluray-1080p
@@ -253,7 +264,24 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
             self.assertNotIn("api_key", rm)
             self.assertNotIn("base_url", rm)
             self.assertEqual(rm["quality_profiles"][0]["name"], "HD Bluray + WEB")
+            self.assertEqual(rm["quality_profiles"][0]["min_format_score"], -200)
+            self.assertEqual(rm["quality_definition"]["preferred_ratio"], 0.5)
+            self.assertEqual(
+                rm["quality_definition"]["qualities"],
+                [
+                    {"name": "Bluray-1080p", "min": 8, "preferred": 45, "max": 180},
+                    {"name": "WEBDL-1080p", "preferred": "unlimited", "max": "unlimited"},
+                    {"name": "WEBRip-1080p", "preferred": 35},
+                ],
+            )
             self.assertEqual(rm["custom_formats"][0]["trash_ids"], ["923b6abef9b17f937fab56cfcf89e1f1"])
+
+            (env.config_dir / "recyclarr/recyclarr.yml").write_text(
+                "radarr:\n  bool_ratio:\n    quality_definition:\n      type: movie\n      preferred_ratio: true\n",
+                encoding="utf-8",
+            )
+            bool_out = json.loads(diag.dispatch(["recyclarr-config"], env=env))
+            self.assertNotIn("preferred_ratio", bool_out["radarr"]["bool_ratio"]["quality_definition"])
 
             (env.config_dir / "recyclarr/recyclarr.yml").write_text(
                 "radarr:\n  bad: !!python/object/apply:os.system ['id']\n",
@@ -279,6 +307,25 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
                             "items": [{"allowed": True, "quality": {"name": "Bluray-1080p"}}],
                             "formatItems": [{"name": "AV1", "score": -10000}, {"name": "Zero", "score": 0}],
                         }
+                    ]
+                if url.endswith("/api/v3/qualitydefinition"):
+                    return [
+                        {
+                            "id": 1,
+                            "title": "Bluray-1080p",
+                            "quality": {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080},
+                            "minSize": 8.0,
+                            "preferredSize": 45.0,
+                            "maxSize": 180.0,
+                        },
+                        {
+                            "id": 2,
+                            "title": "Remux-1080p",
+                            "quality": {"id": 30, "name": "Remux-1080p", "source": "bluray", "resolution": 1080},
+                            "minSize": 0,
+                            "preferredSize": None,
+                            "maxSize": None,
+                        },
                     ]
                 if url.endswith("/api/v3/downloadclient"):
                     return [
@@ -419,19 +466,59 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
                             "privacy": "semiPrivate",
                             "priority": 25,
                             "appProfileId": 1,
-                            "tags": [],
-                            "capabilities": {"categories": [{"id": 2000}, {"id": 5000}]},
+                            "tags": [3],
+                            "capabilities": {"categories": [{"id": 2000}, {"id": 2040}, {"id": 5000}]},
                             "fields": [{"name": "passkey", "value": "example_tracker_passkey_001"}],
                         }
                     ]
                 if url.endswith("/api/v1/indexerstatus"):
                     return [{"indexerId": 10, "disabledTill": None, "mostRecentFailure": None}]
+                if url.endswith("/api/v1/tag"):
+                    return [{"id": 3, "label": "flaresolverr"}]
+                if url.endswith("/api/v1/applications"):
+                    return [
+                        {
+                            "id": 1,
+                            "name": "Radarr",
+                            "implementation": "Radarr",
+                            "syncLevel": "fullSync",
+                            "tags": [],
+                            "fields": [
+                                {"name": "prowlarrUrl", "value": "http://prowlarr:9696"},
+                                {"name": "baseUrl", "value": "http://radarr:7878"},
+                                {"name": "apiKey", "value": "example_radarr_api_key_0001"},
+                                {"name": "syncCategories", "value": [2000, 2040]},
+                            ],
+                        }
+                    ]
                 raise AssertionError(f"Unexpected URL: {url}")
 
             ac = diag.dispatch(["arr-config", "radarr"], env=env, http_get=fake_http)
             self.assertNotIn("example_tracker_passkey_001", ac)
             self.assertNotIn("example_qbit_pass_value_001", ac)
-            self.assertEqual(json.loads(ac)["indexers"][0]["categories"], [2000, 2040])
+            ac_data = json.loads(ac)
+            self.assertEqual(ac_data["indexers"][0]["categories"], [2000, 2040])
+            self.assertEqual(
+                ac_data["quality_definitions"],
+                [
+                    {
+                        "name": "Bluray-1080p",
+                        "source": "bluray",
+                        "resolution": 1080,
+                        "min_mb_per_min": 8.0,
+                        "preferred_mb_per_min": 45.0,
+                        "max_mb_per_min": 180.0,
+                    },
+                    {
+                        "name": "Remux-1080p",
+                        "source": "bluray",
+                        "resolution": 1080,
+                        "min_mb_per_min": 0.0,
+                        "preferred_mb_per_min": None,
+                        "max_mb_per_min": None,
+                    },
+                ],
+            )
 
             rl = json.loads(diag.dispatch(["radarr-library"], env=env, http_get=fake_http))
             self.assertEqual(rl["movies"][0]["media_info"]["subtitles"], "eng/rus/chi")
@@ -448,7 +535,40 @@ class TestYamlAndProjections(unittest.TestCase, DiagFixtureMixin):
 
             pi = diag.dispatch(["prowlarr-indexers"], env=env, http_get=fake_http)
             self.assertNotIn("example_tracker_passkey_001", pi)
-            self.assertEqual(json.loads(pi)["indexers"][0]["capabilities_categories_count"], 2)
+            self.assertNotIn("example_radarr_api_key_0001", pi)
+            self.assertNotIn("baseUrl", pi)
+            self.assertNotIn("prowlarrUrl", pi)
+            pi_data = json.loads(pi)
+            self.assertEqual(pi_data["indexers"][0]["capabilities_categories_count"], 3)
+            self.assertEqual(pi_data["indexers"][0]["capabilities_top_categories"], [2000, 5000])
+            self.assertEqual(pi_data["indexers"][0]["tag_labels"], ["flaresolverr"])
+            self.assertEqual(
+                pi_data["applications"],
+                [
+                    {
+                        "id": 1,
+                        "name": "Radarr",
+                        "implementation": "Radarr",
+                        "syncLevel": "fullSync",
+                        "tags": [],
+                        "tag_labels": [],
+                        "sync_categories": [2000, 2040],
+                    }
+                ],
+            )
+
+            for bad_suffix, cmd_args in (
+                ("/api/v3/qualitydefinition", ["arr-config", "radarr"]),
+                ("/api/v1/tag", ["prowlarr-indexers"]),
+                ("/api/v1/applications", ["prowlarr-indexers"]),
+            ):
+                def bad_http(url: str, hdr: dict | None, suffix: str = bad_suffix):
+                    if url.endswith(suffix):
+                        return {}
+                    return fake_http(url, hdr)
+
+                with self.assertRaises(diag.DiagError):
+                    diag.dispatch(cmd_args, env=env, http_get=bad_http)
 
     def test_bazarr_rest_and_sqlite_fallback(self):
         with tempfile.TemporaryDirectory() as td:

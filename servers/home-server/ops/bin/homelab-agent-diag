@@ -656,8 +656,31 @@ def cmd_recyclarr_config(env: DiagEnv) -> dict[str, Any]:
                 qd_out: dict[str, Any] = {}
                 if isinstance(qdef.get("type"), str):
                     qd_out["type"] = qdef["type"]
-                if isinstance(qdef.get("preferred_ratio"), (int, float)):
-                    qd_out["preferred_ratio"] = qdef["preferred_ratio"]
+                pr = qdef.get("preferred_ratio")
+                if isinstance(pr, (int, float)) and not isinstance(pr, bool):
+                    qd_out["preferred_ratio"] = pr
+                qd_quals = qdef.get("qualities")
+                if isinstance(qd_quals, list):
+                    qd_qualities: list[dict[str, Any]] = []
+                    for item in qd_quals:
+                        if not isinstance(item, dict):
+                            continue
+                        qname = item.get("name")
+                        if not isinstance(qname, str) or not qname:
+                            continue
+                        entry: dict[str, Any] = {"name": qname}
+                        for size_key in ("min", "preferred", "max"):
+                            sval = item.get(size_key)
+                            if isinstance(sval, (int, float)) and not isinstance(sval, bool):
+                                entry[size_key] = sval
+                            elif (
+                                size_key in ("preferred", "max")
+                                and isinstance(sval, str)
+                                and sval.strip().lower() == "unlimited"
+                            ):
+                                entry[size_key] = "unlimited"
+                        qd_qualities.append(entry)
+                    qd_out["qualities"] = qd_qualities
                 inst_out["quality_definition"] = qd_out
 
             qprofiles = cfg.get("quality_profiles")
@@ -783,12 +806,35 @@ def cmd_arr_config(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any
     hdr = {"X-Api-Key": arr_key}
 
     qps = http_get(f"{base}/api/v3/qualityprofile", hdr)
+    qdefs = http_get(f"{base}/api/v3/qualitydefinition", hdr)
     dcs = http_get(f"{base}/api/v3/downloadclient", hdr)
     idxs = http_get(f"{base}/api/v3/indexer", hdr)
     health = http_get(f"{base}/api/v3/health", hdr)
 
-    if not all(isinstance(x, list) for x in (qps, dcs, idxs, health)):
+    if not all(isinstance(x, list) for x in (qps, qdefs, dcs, idxs, health)):
         raise DiagError(f"Unexpected non-list API response from {app}")
+
+    out_qdefs = []
+    for qd in qdefs:
+        if not isinstance(qd, dict):
+            continue
+        qobj = qd.get("quality") if isinstance(qd.get("quality"), dict) else {}
+        name = qobj.get("name") or qd.get("title")
+        if not isinstance(name, str) or not name:
+            continue
+        min_sz = _as_float(qd.get("minSize"))
+        pref_sz = _as_float(qd.get("preferredSize"))
+        max_sz = _as_float(qd.get("maxSize"))
+        out_qdefs.append(
+            {
+                "name": name,
+                "source": qobj.get("source") if isinstance(qobj.get("source"), str) else None,
+                "resolution": _as_int(qobj.get("resolution")),
+                "min_mb_per_min": round(min_sz, 2) if min_sz is not None else None,
+                "preferred_mb_per_min": round(pref_sz, 2) if pref_sz is not None else None,
+                "max_mb_per_min": round(max_sz, 2) if max_sz is not None else None,
+            }
+        )
 
     out_qps = []
     for qp in qps:
@@ -866,6 +912,7 @@ def cmd_arr_config(env: DiagEnv, app: str, http_get: HttpGetFn) -> dict[str, Any
     return {
         "app": app,
         "quality_profiles": out_qps,
+        "quality_definitions": out_qdefs,
         "download_clients": out_dcs,
         "indexers": out_idxs,
         "health": out_health,
@@ -1571,8 +1618,16 @@ def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
     hdr = {"X-Api-Key": arr_key}
     idxs = http_get(f"{base}/api/v1/indexer", hdr)
     statuses = http_get(f"{base}/api/v1/indexerstatus", hdr)
-    if not isinstance(idxs, list) or not isinstance(statuses, list):
+    tags_raw = http_get(f"{base}/api/v1/tag", hdr)
+    apps_raw = http_get(f"{base}/api/v1/applications", hdr)
+    if not all(isinstance(x, list) for x in (idxs, statuses, tags_raw, apps_raw)):
         raise DiagError("Unexpected response from prowlarr indexer API")
+
+    tag_map = {
+        int(t["id"]): str(t["label"])
+        for t in tags_raw
+        if isinstance(t, dict) and _as_int(t.get("id")) is not None and isinstance(t.get("label"), str)
+    }
 
     status_by_id: dict[int, dict[str, Any]] = {}
     for st in statuses:
@@ -1588,6 +1643,21 @@ def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
             continue
         iid = _as_int(idx.get("id"))
         cats = ((idx.get("capabilities") or {}).get("categories") or []) if isinstance(idx.get("capabilities"), dict) else []
+        top_cats: list[int] = []
+        if isinstance(cats, list):
+            top_cat_set: set[int] = set()
+            for cat in cats:
+                if isinstance(cat, dict):
+                    cid = _as_int(cat.get("id"))
+                    if cid is not None and cid >= 1000:
+                        top_cat_set.add((cid // 1000) * 1000)
+            top_cats = sorted(top_cat_set)
+        idx_tags = idx.get("tags")
+        tag_labels = [
+            tag_map[int(tid)]
+            for tid in (idx_tags if isinstance(idx_tags, list) else [])
+            if _as_int(tid) is not None and int(tid) in tag_map
+        ]
         out.append(
             {
                 "id": iid,
@@ -1597,12 +1667,37 @@ def cmd_prowlarr_indexers(env: DiagEnv, http_get: HttpGetFn) -> dict[str, Any]:
                 "privacy": idx.get("privacy"),
                 "priority": idx.get("priority"),
                 "appProfileId": idx.get("appProfileId"),
-                "tags": idx.get("tags"),
+                "tags": idx_tags,
+                "tag_labels": tag_labels,
                 "capabilities_categories_count": len(cats) if isinstance(cats, list) else 0,
+                "capabilities_top_categories": top_cats,
                 "status": status_by_id.get(iid) if iid is not None else None,
             }
         )
-    return {"total_count": len(out), "indexers": out}
+
+    apps_out = []
+    for app_item in apps_raw:
+        if not isinstance(app_item, dict):
+            continue
+        sync_cats: list[int] = []
+        for fld in app_item.get("fields") or []:
+            if isinstance(fld, dict) and fld.get("name") == "syncCategories" and isinstance(fld.get("value"), list):
+                sync_cats = [int(c) for c in fld["value"] if _as_int(c) is not None]
+                break
+        raw_tags = [int(t) for t in (app_item.get("tags") or []) if _as_int(t) is not None]
+        apps_out.append(
+            {
+                "id": _as_int(app_item.get("id")),
+                "name": app_item.get("name"),
+                "implementation": app_item.get("implementation"),
+                "syncLevel": app_item.get("syncLevel"),
+                "tags": raw_tags,
+                "tag_labels": [tag_map[t] for t in raw_tags if t in tag_map],
+                "sync_categories": sync_cats,
+            }
+        )
+
+    return {"total_count": len(out), "indexers": out, "applications": apps_out}
 
 
 def _default_qbit_session(env: DiagEnv, user: str, password: str) -> dict[str, Any]:
