@@ -85,7 +85,8 @@ regressions() {
         ($n[0].checks | map({key: .name, value: .status}) | from_entries) as $now
         | $b[0].checks[]
         | select(.status == "OK")
-        | select(($now[.name] // "MISSING") != "OK")
+        | select((.name | test("^indexer:[^:]+:[0-9]+$")) | not)
+        | select(($now[.name] // "MISSING") | . != "OK" and . != "WARN")
         | .name'
 }
 
@@ -100,8 +101,9 @@ blamed_apps() {
         ($n[0].checks | map({key: .name, value: .}) | from_entries) as $now
         | $b[0].checks[]
         | select(.status == "OK")
+        | select((.name | test("^indexer:[^:]+:[0-9]+$")) | not)
         | $now[.name]
-        | select(. != null and .status != "OK")
+        | select(. != null and .status != "OK" and .status != "WARN")
         | .blames[]' | sort -u
 }
 
@@ -171,9 +173,19 @@ load_restic() {
 # send_summary RUN_DIR HEADLINE : build the summary of a run, send it and remember it.
 send_summary() {
     local run_dir="$1" headline="$2" text updated rolled quarantined minutes
+    local warnings="" last_json="" candidate
     updated="$(awk -F'\t' '{printf "%s %s -> %s; ", $1, substr($3, 8, 12), substr($4, 8, 12)}' "$run_dir/updated.tsv" 2> /dev/null || true)"
     rolled="$(tr '\n' ' ' < "$run_dir/rolled-back.txt" 2> /dev/null || true)"
     quarantined="$(jq -r 'keys | join(" ")' "$QUARANTINE" 2> /dev/null || true)"
+    for candidate in "$run_dir/postboot.json" "$run_dir/after-rollback.json" "$run_dir/after.json"; do
+        if [ -s "$candidate" ]; then
+            last_json="$candidate"
+            break
+        fi
+    done
+    if [ -n "$last_json" ]; then
+        warnings="$(jq -r '[.checks[] | select(.status == "WARN") | .name] | join(" ")' "$last_json" 2> /dev/null || true)"
+    fi
     minutes=$((($(date +%s) - $(cat "$run_dir/start-epoch")) / 60))
     text="$headline
 Snapshot: $(cat "$run_dir/snapshot-id" 2> /dev/null || echo none)
@@ -181,7 +193,12 @@ Debian packages upgraded: $(cat "$run_dir/apt-count" 2> /dev/null || echo 0)
 Containers updated: ${updated:-none}
 Kernel: $(cat "$run_dir/kernel-before" 2> /dev/null || echo '?') -> $(uname -r)
 Rolled back: ${rolled:-none}
-Quarantined: ${quarantined:-none}
+Quarantined: ${quarantined:-none}"
+    if [ -n "$warnings" ]; then
+        text="$text
+Warnings: $warnings"
+    fi
+    text="$text
 Duration: $minutes min"
     log "$text"
     notify "$text"

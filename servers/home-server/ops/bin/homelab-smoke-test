@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# homelab-smoke-test - the health check: test everything, print OK or FAIL per check.
+# homelab-smoke-test - the health check: test everything, print OK, WARN or FAIL per check.
 #
 #   homelab-smoke-test                  run all checks
 #   homelab-smoke-test --no-indexers    skip the slow indexer tests
@@ -52,7 +52,7 @@ mkdir -p -- "$(dirname -- "$JSON_OUT")"
 # BLAMES is a comma-separated list of the apps this check points at.
 record() {
     local name="$1" blames="$2" status="$3" detail="${4:-}"
-    if [ -n "$INJECT" ] && [[ ",$blames," == *",$INJECT,"* ]]; then
+    if [ -n "$INJECT" ] && [ -n "$blames" ] && [[ ",$blames," == *",$INJECT,"* ]]; then
         status=FAIL
         detail="injected for testing"
     fi
@@ -60,6 +60,8 @@ record() {
     printf '%s\t%s\t%s\t%s\n' "$name" "$status" "$blames" "$detail" >> "$TSV"
     if [ "$status" = OK ]; then
         echo "OK   $name"
+    elif [ "$status" = WARN ]; then
+        echo "WARN $name $detail"
     else
         echo "FAIL $name $detail"
         FAILS=$((FAILS + 1))
@@ -113,12 +115,12 @@ compose_env_val() {
 # api_post APP URL : send an empty POST with the app's API key, print the answer.
 # The key goes to curl on stdin, not on the command line.
 api_post() {
-    local key
+    local key timeout="${3:-180}"
     key="$(api_key "$1")"
     if [ -z "$key" ]; then
         return 1
     fi
-    printf 'header = "X-Api-Key: %s"\n' "$key" | curl -s -m 180 -X POST --config - "$2" 2> /dev/null
+    printf 'header = "X-Api-Key: %s"\n' "$key" | curl -s -m "$timeout" -X POST --config - "$2" 2> /dev/null
 }
 
 # download_client_check APP PORT : the app must be able to reach qBittorrent.
@@ -144,10 +146,13 @@ download_client_check() {
     fi
 }
 
-# indexer_checks APP PORT API : one check per indexer, so that an indexer which was
-# already dead before an update is not counted against the update.
+# indexer_checks APP PORT API : test all indexers with a generous timeout so slow
+# FlareSolverr challenges finish cleanly. Individual dead indexers record WARN
+# (advisory, empty blames); only an API failure or 0 working indexers fails.
 indexer_checks() {
-    local app="$1" port="$2" api="$3" body id valid blames="prowlarr,flaresolverr"
+    local app="$1" port="$2" api="$3" body id valid api_blames working_blames
+    local total=0 ok_count=0
+    local -a fail_ids=()
     if ! is_running "$app"; then
         return 0
     fi
@@ -155,19 +160,41 @@ indexer_checks() {
         record "indexer:$app:api" "$app" FAIL "not tested: $app itself does not answer"
         return 0
     fi
-    body="$(api_post "$app" "http://$HOST_IP:$port/api/$api/indexer/testall")" || body=""
+    if [ "$app" = "prowlarr" ]; then
+        api_blames="prowlarr,flaresolverr"
+        working_blames="prowlarr,flaresolverr,gluetun"
+    elif [[ "$WEB_OK" != *" prowlarr "* ]]; then
+        api_blames="gluetun,prowlarr"
+        working_blames="gluetun,prowlarr"
+    else
+        api_blames="$app,prowlarr"
+        working_blames="$app,prowlarr,flaresolverr,gluetun"
+    fi
+    body="$(api_post "$app" "http://$HOST_IP:$port/api/$api/indexer/testall" 420)" || body=""
     if ! printf '%s' "$body" | jq -e 'type == "array"' > /dev/null 2>&1; then
-        record "indexer:$app:api" "$blames" FAIL "no usable answer from the indexer test"
+        record "indexer:$app:api" "$api_blames" FAIL "no usable answer from the indexer test"
         return 0
     fi
-    record "indexer:$app:api" "$blames" OK
+    record "indexer:$app:api" "$api_blames" OK
     while IFS=$'\t' read -r id valid; do
+        total=$((total + 1))
         if [ "$valid" = "true" ]; then
-            record "indexer:$app:$id" "$blames" OK
+            ok_count=$((ok_count + 1))
+            record "indexer:$app:$id" "" OK
         else
-            record "indexer:$app:$id" "$blames" FAIL "indexer number $id does not answer"
+            fail_ids+=("$id")
+            record "indexer:$app:$id" "" WARN "indexer number $id does not answer"
         fi
     done < <(printf '%s' "$body" | jq -r 'sort_by(.id) | .[] | [(.id | tostring), (.isValid | tostring)] | @tsv')
+    if [ "$total" -eq 0 ]; then
+        record "indexer:$app:working" "$working_blames" OK "no enabled indexers"
+    elif [ "$ok_count" -gt 0 ] && [ "${#fail_ids[@]}" -eq 0 ]; then
+        record "indexer:$app:working" "$working_blames" OK "$ok_count/$total indexers OK"
+    elif [ "$ok_count" -gt 0 ]; then
+        record "indexer:$app:working" "$working_blames" OK "$ok_count/$total indexers OK (warn: ${fail_ids[*]})"
+    else
+        record "indexer:$app:working" "$working_blames" FAIL "0/$total indexers answered"
+    fi
 }
 
 # ---- 1. Containers ------------------------------------------------------------

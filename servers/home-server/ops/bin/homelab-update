@@ -180,7 +180,7 @@ STAGE="health check before the update"
 BASE="$RUN_DIR/baseline.json"
 /usr/local/bin/homelab-smoke-test --json "$BASE" > "$RUN_DIR/baseline.txt" || true
 jq -e '.checks | length > 0' "$BASE" > /dev/null
-log "Baseline: $(grep -c '^OK' "$RUN_DIR/baseline.txt" || true) checks OK, $(grep -c '^FAIL' "$RUN_DIR/baseline.txt" || true) already failing"
+log "Baseline: $(grep -c '^OK' "$RUN_DIR/baseline.txt" || true) checks OK, $(grep -c '^WARN' "$RUN_DIR/baseline.txt" || true) warnings, $(grep -c '^FAIL' "$RUN_DIR/baseline.txt" || true) already failing"
 
 if [ -n "$DRILL_APP" ]; then
     STAGE="rollback drill: $DRILL_APP is not a running service of project $MAIN_PROJECT"

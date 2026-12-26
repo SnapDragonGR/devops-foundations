@@ -160,6 +160,7 @@ services:
       gluetun:
         condition: service_healthy
         restart: true
+    shm_size: 512m
     environment:
       - LOG_LEVEL=info
       - LOG_HTML=false
@@ -169,7 +170,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: 2G
 
   jellyfin:
     image: lscr.io/linuxserver/jellyfin:latest
