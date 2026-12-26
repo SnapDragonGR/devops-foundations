@@ -55,7 +55,7 @@ quality/cost trade-off rather than an unfinished Stage 2 pipeline.
 - `python3 -m jobhunter prep <id> [--out PATH]` — print/save Gemini Notebook Prep Packet
 - `python3 -m jobhunter render <id> --stdin|--file PATH [--no-telegram]` — render PDFs from JSON
 - `python3 -m jobhunter render-smoke` — verify EN + SV monochrome A4 PDFs & omitted GPA
-- `python3 -m jobhunter bot` — run Telegram bot (`Prep`, `Applied`, `Skip`, `/status`, `/prep`, `/render`, `/pause`, `/resume`)
+- `python3 -m jobhunter bot` — run Telegram bot (`Prep`, `Applied`, `Skip`, `/status`, `/drain`, `/prep`, `/render`, `/pause`, `/resume`)
 - `python3 -m jobhunter status --check-llm` — inspect counts, timestamps, LLM status
 - `python3 -m jobhunter list --status shortlisted` — list tracked jobs
 - `python3 -m jobhunter mark <id> applied|skipped|shortlisted` — update job status

@@ -11,6 +11,7 @@ import secrets
 import signal
 import socket
 import sys
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -26,6 +27,7 @@ from .prep import TELEGRAM_INLINE_PREP_MAX, build_prep_packet
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 _BOT_PATH_RE = re.compile(r"/bot[^/\s]+/")
+_DRAIN_THREAD_LOCK = threading.Lock()
 
 
 class TelegramError(RuntimeError):
@@ -290,6 +292,7 @@ class TelegramClient:
             {
                 "commands": [
                     {"command": "status", "description": "DB counts, last runs, and LLM status"},
+                    {"command": "drain", "description": "Score queued jobs now using local Qwen"},
                     {"command": "prep", "description": "Send Gemini Notebook prep packet for a job ID"},
                     {"command": "render", "description": "Render PDFs from Gemini JSON for a job ID"},
                     {"command": "pause", "description": "Hold local-LLM Stage 1 scoring"},
@@ -596,6 +599,86 @@ def _handle_render_request(
         )
 
 
+def _format_drain_summary(summary: dict[str, Any], remaining: int) -> str:
+    if summary.get("paused"):
+        return "Scoring is paused. Send /resume first, then /drain."
+    if summary.get("offline"):
+        return "LLM is offline — make sure Qwen is running on gleb-fedora."
+    scored = int(summary.get("scored") or 0)
+    shortlisted = int(summary.get("shortlisted") or 0)
+    low_score = int(summary.get("low_score") or 0)
+    failed = int(summary.get("failed") or 0)
+    if summary.get("interrupted"):
+        msg = (
+            f"Drain stopped mid-batch (LLM went offline). "
+            f"Scored {scored} (shortlisted {shortlisted}, low_score {low_score}, failed {failed}). "
+            f"Remaining queued: {remaining}."
+        )
+    else:
+        msg = (
+            f"Drain done: scored {scored} "
+            f"(shortlisted {shortlisted}, low_score {low_score}, failed {failed}). "
+            f"Remaining queued: {remaining}."
+        )
+    if remaining > 0:
+        msg += " Send /drain again to score the next batch."
+    return msg
+
+
+def _trigger_drain(
+    config: Config,
+    store: JobStore,
+    tg: TelegramClient,
+    llm_client: OpenAICompatClient | None = None,
+    *,
+    background: bool = True,
+) -> threading.Thread | None:
+    if store.get_state("paused") == "1":
+        tg.send_message("Scoring is paused. Send /resume first, then /drain.")
+        return None
+    if not _DRAIN_THREAD_LOCK.acquire(blocking=False):
+        tg.send_message("A drain is already running.")
+        return None
+    try:
+        queued = store.status_counts().get("queued_score", 0)
+        queued_txt = f"{queued} queued" if queued else "checking queue"
+        tg.send_message(f"Starting drain in the background ({queued_txt})...")
+    except Exception:
+        _DRAIN_THREAD_LOCK.release()
+        raise
+
+    def _worker() -> None:
+        from .pipeline import LockBusyError, run_drain
+
+        try:
+            with JobStore(config.db_path) as bg_store:
+                summary = run_drain(config, bg_store, llm_client=llm_client, tg=tg)
+                remaining = bg_store.status_counts().get("queued_score", 0)
+            tg.send_message(_format_drain_summary(summary, remaining))
+        except LockBusyError:
+            tg.send_message("A drain is already running.")
+        except Exception as exc:  # noqa: BLE001
+            print(f"telegram drain error: {exc}", file=sys.stderr, flush=True)
+            try:
+                tg.send_message(f"Drain error: {html.escape(str(exc)[:200])}")
+            except TelegramError:
+                pass
+        finally:
+            _DRAIN_THREAD_LOCK.release()
+
+    if background:
+        thread = threading.Thread(target=_worker, name="jobhunter-tg-drain", daemon=True)
+        try:
+            thread.start()
+        except Exception:
+            _DRAIN_THREAD_LOCK.release()
+            raise
+        return thread
+
+    _worker()
+    return None
+
+
 def handle_update(
     update: dict[str, Any],
     store: JobStore,
@@ -604,6 +687,7 @@ def handle_update(
     llm_client: OpenAICompatClient | None = None,
     html_renderer: Any = None,
     pdf_renderer: Any = None,
+    drain_in_background: bool = True,
 ) -> bool:
     """Handle one Telegram update; returns True if authorized & processed."""
     allowed = str(config.tg_chat_id).strip()
@@ -688,6 +772,14 @@ def handle_update(
 
     if cmd == "/status":
         tg.send_message(_format_status_text(store, config, llm_client))
+    elif cmd == "/drain":
+        _trigger_drain(
+            config,
+            store,
+            tg,
+            llm_client=llm_client,
+            background=drain_in_background,
+        )
     elif cmd == "/prep":
         if len(tokens) < 2 or not tokens[1].isdigit():
             tg.send_message("Usage: /prep <job_id>")
@@ -714,18 +806,21 @@ def handle_update(
         tg.send_message("Stage 1 scoring paused. Ingest still collects ads; send /resume to continue.")
     elif cmd == "/resume":
         store.set_state("paused", "0")
-        tg.send_message("Stage 1 scoring resumed. Queued jobs will score on the next drain run.")
+        tg.send_message(
+            "Stage 1 scoring resumed. Send /drain to score now, or wait for the next 30m run."
+        )
     elif cmd in ("/start", "/help"):
         tg.send_message(
             "<b>job-hunter commands</b>\n"
             "/status — DB counts, last runs, LLM status\n"
+            "/drain — score queued jobs now using local Qwen\n"
             "/prep &lt;id&gt; — send Gemini Notebook Prep Packet\n"
             "/render &lt;id&gt; &lt;json&gt; — render PDFs (or just reply to a Prep Packet)\n"
             "/pause — hold Stage 1 scoring\n"
             "/resume — resume Stage 1 scoring"
         )
     else:
-        tg.send_message("Unknown command. Try /status, /prep, /render, /pause, or /resume.")
+        tg.send_message("Unknown command. Try /status, /drain, /prep, /render, /pause, or /resume.")
     return True
 
 

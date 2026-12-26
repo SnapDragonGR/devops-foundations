@@ -19,7 +19,9 @@ from jobhunter.pipeline import LockBusyError, exclusive_lock, run_drain, run_ing
 from jobhunter.telegram import (
     TelegramClient,
     TelegramError,
+    _DRAIN_THREAD_LOCK,
     _scrub_token,
+    _trigger_drain,
     format_job_card,
     handle_update,
 )
@@ -189,6 +191,76 @@ class TestPipeline(unittest.TestCase):
 
 
 class TestTelegramBot(unittest.TestCase):
+    def test_telegram_drain_command_states_and_lock(self):
+        t0 = datetime(2026, 12, 26, 17, 30, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _make_config(tmp_path, chat_id="999")
+            tg = _FakeTelegram()
+            with JobStore(cfg.db_path) as store:
+                ad = JobAd("jobtech", "1", "Linux Admin", "A AB", "Linux and Docker.", municipality="Växjö")
+                filt = FilterResult(True, None, ["linux"], "en", "Växjö", "priority", "onsite_or_unspecified", False, False)
+                store.upsert_ingested_ad(ad, filt, now_utc=t0)
+
+                # 1. Paused -> refuses without calling LLM.
+                store.set_state("paused", "1")
+                with mock.patch.object(OpenAICompatClient, "probe") as mock_probe:
+                    self.assertTrue(
+                        handle_update(
+                            {"message": {"chat": {"id": 999}, "text": "/drain"}},
+                            store, tg, cfg, drain_in_background=False,
+                        )
+                    )
+                    mock_probe.assert_not_called()
+                self.assertIn("Scoring is paused", tg.sent[-1][0])
+                store.set_state("paused", "0")
+
+                # 2. Offline -> notifies start + offline message.
+                with mock.patch.object(OpenAICompatClient, "probe", side_effect=LLMOfflineError("offline")):
+                    handle_update(
+                        {"message": {"chat": {"id": 999}, "text": "/drain"}},
+                        store, tg, cfg, drain_in_background=False,
+                    )
+                self.assertIn("Starting drain", tg.sent[-2][0])
+                self.assertIn("LLM is offline", tg.sent[-1][0])
+
+                # 3. Online with 1 queued job -> scores, sends lead card, sends summary.
+                with (
+                    mock.patch.object(OpenAICompatClient, "probe", return_value=["qwen-mock"]),
+                    mock.patch.object(
+                        OpenAICompatClient,
+                        "chat_json",
+                        return_value=LLMResponse(_valid_eval(8), "qwen-mock", 1.0, 80, 40, True),
+                    ),
+                ):
+                    handle_update(
+                        {"message": {"chat": {"id": 999}, "text": "/drain"}},
+                        store, tg, cfg, drain_in_background=False,
+                    )
+                self.assertEqual(
+                    tg.sent[-1][0],
+                    "Drain done: scored 1 (shortlisted 1, low_score 0, failed 0). Remaining queued: 0.",
+                )
+                self.assertEqual(store.status_counts().get("shortlisted"), 1)
+
+                # 4. drain.lock already held -> reports already running.
+                with exclusive_lock(cfg.data_dir / "drain.lock"):
+                    handle_update(
+                        {"message": {"chat": {"id": 999}, "text": "/drain"}},
+                        store, tg, cfg, drain_in_background=False,
+                    )
+                self.assertEqual(tg.sent[-1][0], "A drain is already running.")
+
+                # 5. Background thread completes with its own SQLite connection and releases lock.
+                with mock.patch.object(OpenAICompatClient, "probe", return_value=["qwen-mock"]):
+                    thread = _trigger_drain(cfg, store, tg, background=True)
+                    self.assertIsNotNone(thread)
+                    assert thread is not None
+                    thread.join(timeout=5.0)
+                    self.assertFalse(thread.is_alive())
+                self.assertFalse(_DRAIN_THREAD_LOCK.locked())
+                self.assertIn("Remaining queued: 0.", tg.sent[-1][0])
+
     def test_html_escape_and_unsafe_url_dropped(self):
         job = {
             "id": 42,
